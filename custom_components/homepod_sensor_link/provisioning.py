@@ -7,6 +7,7 @@ from homeassistant.core import HomeAssistant
 from .vault import Vault
 
 
+import asyncio
 from copy import deepcopy
 import uuid
 
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused
 
 BOOT = "homepod_sensor_link.boot"
+PREPARATION_PROBE_TIMEOUT = 120
 
 
 class AccessoryPinRequired(SafetyFailure):
@@ -65,6 +67,7 @@ async def prepare(
     transition_confirmed: bool = False,
     preferred_keys: frozenset[str] = frozenset(),
     required_key: str | None = None,
+    verified_only: bool = False,
 ) -> list[str]:
     """Only read-only probes here. Commit each device independently before writes."""
     results = []
@@ -80,10 +83,23 @@ async def prepare(
         transitioning = previous is not None and previous["phase"] == "transition_required"
         if transitioning and not transition_confirmed:
             raise SafetyFailure("explicit_transition_required")
+        pinned_source = previous.get("source_pin") if previous else None
+        preserve_previous = False
+        if previous and verified_only:
+            target = previous["target"]
+            if (
+                "ha_key" in target
+                and imported["accessories"].get(identifier.lower()) != target["accessory_key"].lower()
+            ):
+                continue
+            preserve_previous = previous["phase"] != "needs_credentials" or previous.get("cancelled", False)
+            if preserve_previous and (not pinned_source or previous.get("authorised_boot") == boot_id(hass)):
+                continue
         if (
             previous
             and not transitioning
             and not force_validate
+            and not verified_only
             and previous["phase"] != "needs_credentials"
             and not (recovery and "source" not in previous["target"])
         ):
@@ -100,7 +116,39 @@ async def prepare(
             target = make_owned(raw_id, public, discovered[identifier].get("endpoint", {}))
         if previous and "ha_key" not in previous["target"]:
             target["entry_id"] = previous["target"]["entry_id"]
-        target["recovery"] = recovery
+        if not preserve_previous:
+            target["recovery"] = recovery
+        target.pop("source", None)
+        source = None
+        # Keep the network deadline outside the durable commit so an expired
+        # read-only probe cannot hide a successful journal write from the flow.
+        async with asyncio.timeout(PREPARATION_PROBE_TIMEOUT):
+            for candidate in imported.get("controllers", [])[:3]:
+                if candidate["iOSPairingId"] == target["ha_id"]:
+                    continue
+                candidate_pin = {k: v for k, v in candidate.items() if k != "iOSDeviceLTSK"}
+                if preserve_previous and candidate_pin != pinned_source:
+                    continue
+                trial = {**target, "source": candidate}
+                try:
+                    await backend.inspect_recovery(trial)
+                    await backend.read_ha(trial, source=True)
+                except SafetyFailure:
+                    continue
+                # Network/read failures deliberately stop matching; they do not
+                # justify trying every identity or permitting a pairing write.
+                if pinned_source and pinned_source != candidate_pin:
+                    raise SafetyFailure("recovery_identity_changed")
+                source = candidate
+                break
+        if source is None and verified_only:
+            continue
+        if preserve_previous:
+            # The matching administrator has authenticated. Keep the interrupted journal and its write authority.
+            key = target["entry_id"]
+            if vault.revision_for_accessory(identifier, required_key=key) == revision:
+                results.append(key)
+            continue
         record = {
             **(previous or {}),
             "target": target,
@@ -110,27 +158,6 @@ async def prepare(
             "error": None,
             "flow_id": flow_id,
         }
-        target.pop("source", None)
-        source = None
-        for candidate in imported.get("controllers", [])[:3]:
-            if candidate["iOSPairingId"] == target["ha_id"]:
-                continue
-            trial = {**target, "source": candidate}
-            try:
-                await backend.inspect_recovery(trial)
-                await backend.read_ha(trial, source=True)
-            except SafetyFailure:
-                continue
-            # Network/read failures deliberately stop matching; they do not
-            # justify trying every identity or permitting a pairing write.
-            if (
-                previous
-                and previous.get("source_pin")
-                and previous["source_pin"] != {k: v for k, v in candidate.items() if k != "iOSDeviceLTSK"}
-            ):
-                raise SafetyFailure("recovery_identity_changed")
-            source = candidate
-            break
         if source is None:
             record["error"] = "administrator_not_matched"
             record["phase"] = "needs_credentials"
@@ -143,7 +170,7 @@ async def prepare(
             record.pop("authorised_boot", None)
         if record["phase"] == "prepared":
             record["authorised_boot"] = boot_id(hass)
-        if await vault.put(target["entry_id"], record, revision=revision):
+        if await vault.put(target["entry_id"], record, revision=revision, new_accessory=previous is None):
             results.append(target["entry_id"])
     return results
 

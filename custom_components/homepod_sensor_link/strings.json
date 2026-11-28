@@ -50,7 +50,7 @@
       },
       "credential_export": {
         "title": "Paste credential export",
-        "description": "Open your selected HAP CSV/JSON export (maximum 128 KiB), or an irestore v0.4.0 JSON export (maximum 6 MiB), in a text editor and paste its contents below. From irestore dumps, only non-deleted com.apple.hap.pairing records in General are imported; other credentials are discarded. The text is visible while you edit it. Raw exports stay in memory and are not saved as uploaded files. Address hints in pairing JSON trigger fresh discovery; review the discovered devices before continuing setup.\n\nFor irestore, [reduce the export locally]({irestore_reduction_url}) before pasting to keep unrelated keychain items out of the clipboard and this form.",
+        "description": "Open your selected HAP CSV/JSON export (maximum 128 KiB), or an irestore v0.4.0 JSON export (maximum 6 MiB), in a text editor and paste its contents below. For irestore dumps, the importer reads non-deleted HomeKit pairing records in General and skips accessory records with unsupported key formats. When adding devices from an export, setup continues for selected HomePods with verified credentials. You can import again to add HomePods that were skipped. The text is visible while you edit it. Raw exports stay in memory and are not saved as uploaded files. Address hints in pairing JSON trigger fresh discovery; review the discovered devices before continuing setup.\n\nFor irestore, [reduce the export locally]({irestore_reduction_url}) before pasting to keep unrelated keychain items out of the clipboard and this form.",
         "data": {
           "credential_export": "CSV or JSON export"
         }
@@ -78,7 +78,20 @@
         "description": "The search could not complete. Check the local network connection and try again.\n\nMake sure your HomePods are powered on and Home Assistant can reach them on the local network. Their HomeKit sensor service must be discoverable; appearing as an AirPlay player is not enough.\n\nSearch again, or import a pairing export with local address hints to help find missing HomePods.",
         "menu_options": {
           "devices": "Search again",
-          "import_missing": "Import pairing export"
+          "import_missing": "Import pairing export",
+          "finish_import": "Finish without changes"
+        },
+        "menu_option_descriptions": {
+          "finish_import": "Matching HomePods are already managed."
+        }
+      },
+      "import_matches": {
+        "title": "Matching HomePods are already managed",
+        "description": "Search again if you expected to add another HomePod, or finish without changes.",
+        "menu_options": {
+          "devices": "Search again",
+          "import_missing": "Import another pairing export",
+          "finish_import": "Finish without changes"
         }
       },
       "manage_actions": {
@@ -163,7 +176,8 @@
       "device_updated": "Device settings updated.",
       "reauth_not_required": "These monitoring-only devices do not need an administrator credential. Use Reconfigure to manage them.",
       "reauth_successful": "The existing pinned administrator credentials were verified.",
-      "reconfigure_successful": "The selected HomePods have been added to HomePod Sensor Link.",
+      "reconfigure_successful": "HomePod Sensor Link setup was updated.",
+      "import_already_managed": "Matching HomePods are already managed.",
       "explicit_transition_required": "Use Reconfigure → Create separate connections for previously adopted devices, then confirm and import your own authorised export."
     }
   },

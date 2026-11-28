@@ -144,12 +144,13 @@ class DirectedFlowTests(unittest.IsolatedAsyncioTestCase):
                     for record in corrected.values():
                         record["AccessoryIP"] = "192.0.2.2"
                         record["AccessoryIPs"] = ["192.0.2.2"]
-                    found = {"missing-homepod": {"name": "Missing HomePod"}}
+                    identifier = next(iter(corrected))
+                    found = {identifier: {"name": "Missing HomePod"}}
                     with patch.object(config_flow, "discover_devices", AsyncMock(return_value=found)) as discover:
                         result = await manager.async_configure(flow_id, {"credential_export": json.dumps(corrected)})
                     discover.assert_awaited_once_with(self.hass, hosts=["192.0.2.2"])
                     self.assertEqual(result["step_id"], "devices")
-                    self.assertEqual(result["data_schema"]({})["devices"], ["missing-homepod"])
+                    self.assertEqual(result["data_schema"]({})["devices"], [identifier])
                     self.assertFalse(hasattr(flow, "_task"))
                     self.assertEqual(self.vault.records(), {})
                     manager.async_abort(flow_id)
@@ -175,11 +176,10 @@ class DirectedFlowTests(unittest.IsolatedAsyncioTestCase):
         flow = self.flow()
         async with self.flow_environment():
             await flow.async_step_user()
-            found = {f"candidate-{i}": {"name": f"Device {i}"} for i in range(4)}
+            exported = pairing_dictionary()
+            found = {identifier: {"name": f"Device {i}"} for i, identifier in enumerate(exported)}
             with patch.object(config_flow, "discover_devices", AsyncMock(return_value=found)) as discover:
-                result = await flow.async_step_credential_export(
-                    {"credential_export": json.dumps(pairing_dictionary())}
-                )
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(exported)})
             self.assertEqual(result["step_id"], "devices")
             self.assertEqual(result["data_schema"]({})["devices"], list(found))
             discover.assert_awaited_once_with(self.hass, hosts=["192.0.2.1"])
@@ -217,9 +217,11 @@ class DirectedFlowTests(unittest.IsolatedAsyncioTestCase):
                 parse.assert_not_called()
 
     async def test_direct_import_without_hints_reviews_devices_but_reauth_keeps_selection(self):
+        entry = fixtures.entry({"device_keys": []})
+        self.hass.config_entries._entries[entry.entry_id] = entry
         for source, selected, expected in (("reconfigure", [], "devices"), ("reauth", ["selected"], "verify")):
             with self.subTest(source=source):
-                flow = self.flow(source)
+                flow = self.flow(source, entry)
                 flow._selected = selected
                 flow._force_validate = source == "reauth"
                 async with self.flow_environment():

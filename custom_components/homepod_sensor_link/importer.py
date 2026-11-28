@@ -6,7 +6,6 @@ from .models import Data
 
 
 import base64
-from collections.abc import Collection
 import csv
 import io
 import json
@@ -29,9 +28,15 @@ TRANSPORT_FIELDS = {"AccessoryIP", "AccessoryIPs", "AccessoryPort", "Connection"
 _BTLE_LABEL = "BTLE HomeKit Accessory Identifier"
 _IRESTORE_BTLE_LABEL = _BTLE_LABEL.encode("ascii")
 _IRESTORE_ACCESSORY_LABEL = b"Paired HomeKit Accessory"
+_IRESTORE_CONTROLLER_LABELS = {
+    b"HomeKit Pairing Identity",
+    b"HomeKit Pairing Identity Backup",
+    b"Backup of identity used to pair with HomeKit accessories",
+}
 _IRESTORE_TEXT_CONTROLLER = re.compile(rb"[0-9a-fA-F]{64}\+[0-9a-fA-F]{64}")
 _IRESTORE_TEXT_ACCESSORY = re.compile(rb"[0-9a-fA-F]{64}")
 _CSV_BINARY_PLACEHOLDER = re.compile(r"[0-9]+ bytes \(binary\)")
+type _RawControllerCandidate = Literal["accessory", "unclassified"]
 type _ExportErrorCode = Literal[
     "invalid_credential_export",
     "credential_export_too_large",
@@ -130,7 +135,7 @@ def _irestore_labels(record: Data, fields: dict[str, str]) -> set[bytes]:
     return labels
 
 
-def _irestore_records(data: Data) -> tuple[list[Data], list[Data], set[int]]:
+def _irestore_records(data: Data) -> tuple[list[Data], list[Data], dict[int, _RawControllerCandidate]]:
     """Discard other categories/groups before reading any account or key data."""
     records = data["General"]
     if records is None:
@@ -140,7 +145,7 @@ def _irestore_records(data: Data) -> tuple[list[Data], list[Data], set[int]]:
         raise ValueError
     controllers: list[Data] = []
     accessories: list[Data] = []
-    accessory_labeled_controllers: set[int] = set()
+    raw_controllers: dict[int, _RawControllerCandidate] = {}
     for record in records:
         if not isinstance(record, dict):
             raise ValueError
@@ -162,29 +167,37 @@ def _irestore_records(data: Data) -> tuple[list[Data], list[Data], set[int]]:
         if _IRESTORE_BTLE_LABEL in label_names:
             # A BLE identifier is metadata, even if its length matches a key.
             continue
-        identifier = _irestore_bytes(record, fields, "acct").decode("utf-8")
+        account = _irestore_bytes(record, fields, "acct")
         value = _irestore_bytes(record, fields, "v_Data")
-        raw_with_accessory_label = len(value) == 64 and _IRESTORE_ACCESSORY_LABEL in label_names
-        if _IRESTORE_TEXT_CONTROLLER.fullmatch(value):
+        accessory_label = _IRESTORE_ACCESSORY_LABEL in label_names
+        controller_label = bool(label_names & _IRESTORE_CONTROLLER_LABELS)
+        text_controller = _IRESTORE_TEXT_CONTROLLER.fullmatch(value)
+        if text_controller:
             # The separator identifies a text controller key pair independently of optional labels.
             value = bytes.fromhex(value.replace(b"+", b"").decode("ascii"))
-        elif raw_with_accessory_label and _IRESTORE_TEXT_ACCESSORY.fullmatch(value):
+        elif len(value) == 64 and accessory_label and _IRESTORE_TEXT_ACCESSORY.fullmatch(value):
             # Only an accessory label disambiguates a 64-character text pin from a raw controller.
             value = bytes.fromhex(value.decode("ascii"))
+        if len(value) not in (32, 64):
+            if controller_label and not accessory_label:
+                raise CredentialExportError("irestore_unsupported_key_format")
+            # Other records in the HAP access group can carry metadata instead of a key.
+            continue
         if len(value) == 64:
-            if raw_with_accessory_label:
-                # Defer legacy raw key proof until after the record counts have been checked.
-                accessory_labeled_controllers.add(len(controllers))
+            if not text_controller and (accessory_label or not controller_label):
+                # A raw payload of this size may be a legacy controller or unrelated metadata.
+                raw_controllers[len(controllers)] = "accessory" if accessory_label else "unclassified"
+                identifier: str | bytes = account
+            else:
+                identifier = account.decode("utf-8")
             controllers.append(
                 {"iOSPairingId": identifier, "iOSDeviceLTPK": value[:32].hex(), "iOSDeviceLTSK": value[32:].hex()}
             )
-        elif len(value) == 32:
-            accessories.append({"AccessoryPairingID": identifier, "AccessoryLTPK": value.hex()})
         else:
-            raise CredentialExportError("irestore_unsupported_key_format")
+            accessories.append({"AccessoryPairingID": account.decode("utf-8"), "AccessoryLTPK": value.hex()})
     if not controllers:
         raise CredentialExportError("irestore_no_controller")
-    return controllers, accessories, accessory_labeled_controllers
+    return controllers, accessories, raw_controllers
 
 
 def parse_export(content: bytes | str) -> Data:
@@ -297,7 +310,7 @@ def _parse_export(content: bytes | str) -> Data:
 
 
 def _normalize_credentials(
-    controllers: list[Data], accessories: list[Data], accessory_labeled_controllers: Collection[int] = ()
+    controllers: list[Data], accessories: list[Data], raw_controllers: dict[int, _RawControllerCandidate] | None = None
 ) -> Data:
     """Validate pairing records shared by all export formats."""
     if (
@@ -310,20 +323,29 @@ def _normalize_credentials(
     identities: dict[str, Data] = {}
     pins: dict[str, str] = {}
     raw_ids: dict[str, str] = {}
+    raw_controllers = raw_controllers or {}
+    unclassified_mismatch = False
     for index, source in enumerate(controllers):
         if set(source) - {"iOSPairingId", "iOSDeviceLTSK", "iOSDeviceLTPK"}:
             raise ValueError
-        identifier = _identifier(source["iOSPairingId"])
+        kind = raw_controllers.get(index)
         secret = _hex(source["iOSDeviceLTSK"], 64)
         public = _public(secret)
         if "iOSDeviceLTPK" in source and _hex(source["iOSDeviceLTPK"], 64) != public:
-            if index in accessory_labeled_controllers:
-                raise CredentialExportError("irestore_unsupported_key_format")
-            raise _ControllerKeyMismatch
+            if kind is None:
+                raise _ControllerKeyMismatch
+            unclassified_mismatch |= kind == "unclassified"
+            continue
+        account = source["iOSPairingId"]
+        identifier = _identifier(account.decode("utf-8") if kind is not None else account)
         value = {"iOSPairingId": identifier, "iOSDeviceLTSK": secret, "iOSDeviceLTPK": public}
         if identifier in identities and identities[identifier] != value:
             raise _ConflictingPairingRecords
         identities[identifier] = value
+    if not identities:
+        if unclassified_mismatch:
+            raise _ControllerKeyMismatch
+        raise CredentialExportError("irestore_no_controller")
     for accessory in accessories:
         if set(accessory) != {"AccessoryPairingID", "AccessoryLTPK"}:
             raise ValueError

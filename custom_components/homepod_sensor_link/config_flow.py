@@ -1,6 +1,7 @@
 """Discover, import and commission dedicated controllers through one administrator-owned flow."""
 
 from __future__ import annotations
+from collections.abc import Collection
 from contextlib import suppress
 from typing import cast
 from .models import Data, ProvisioningBackend, Record
@@ -49,6 +50,8 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._force_validate = False
         self._owner: str | None = None
         self._imported: Data | None = None
+        self._export_import = False
+        self._matched_existing_pins: dict[str, str] = {}
         self._credentials_lock = asyncio.Lock()
         self._removed = False
         self._discovery_hosts: list[str] = []
@@ -71,6 +74,21 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self.context.get("source") == "reauth":
             return self._get_reauth_entry()
         return self._get_reconfigure_entry() if self.context.get("source") == "reconfigure" else None
+
+    @staticmethod
+    def _managed_pins(records: dict[str, Record], keys: frozenset[str]) -> dict[str, str]:
+        return {
+            record["target"]["accessory_id"].lower(): record["target"]["accessory_key"].lower()
+            for key, record in records.items()
+            if key in keys and (record.get("source_pin") or record.get("commissioned"))
+        }
+
+    @staticmethod
+    def _only_managed_devices(
+        identifiers: Collection[str], imported_pins: dict[str, str], managed_pins: dict[str, str]
+    ) -> bool:
+        matches = {identifier for identifier, _ in imported_pins.items() & managed_pins.items()}
+        return bool(identifiers) and all(identifier.lower() in matches for identifier in identifiers)
 
     async def async_step_reauth(self, entry_data: Data) -> ConfigFlowResult:
         return self.async_show_form(step_id="reauth_confirm", data_schema=vol.Schema({}))
@@ -198,7 +216,8 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Hide active and transition-only devices even if an interrupted flow
         # left another journal record for the same accessory.
         excluded = set()
-        for record in self._vault.records().values():
+        records = self._vault.records()
+        for record in records.values():
             identifier = record["target"]["accessory_id"].lower()
             if record["phase"] in ("active", "transition_required"):
                 excluded.add(identifier)
@@ -206,8 +225,41 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._discovered.setdefault(identifier, {"name": record.get("name", "HomePod")})
         for identifier in excluded:
             self._discovered.pop(identifier, None)
+        pins: dict[str, str] | None = None
+        managed: dict[str, str] = {}
+        current_entry: ConfigEntry | None = None
+        if self._imported is not None and self._export_import and not self._selected_keys:
+            pins = self._imported["accessories"]
+            try:
+                current_entry = self._current()
+            except UnknownEntry:
+                self._imported = None
+                self._discovery_hosts = []
+                return self.async_abort(reason="verification_failed")
+            if current_entry is not None:
+                managed = self._managed_pins(records, frozenset(current_entry.data["device_keys"]))
+            eligible = pins.keys() - managed.keys()
+            self._discovered = {
+                identifier: details
+                for identifier, details in self._discovered.items()
+                if identifier.lower() in eligible
+            }
         if not self._discovered:
-            return await self.async_step_discovery_failed() if errors else await self.async_step_no_devices()
+            matched_existing = False
+            if pins is not None and pins.items() & managed.items():
+                if not self._valid_import_inventory(current_entry, records):
+                    self._imported = None
+                    self._discovery_hosts = []
+                    return self.async_abort(reason="verification_failed")
+                if self._only_managed_devices([*self._selected, *pins], pins, managed):
+                    self._imported = None
+                    return self.async_abort(reason="import_already_managed")
+                matched_existing = True
+            if errors:
+                return await self.async_step_discovery_failed(matched_existing=matched_existing)
+            if matched_existing:
+                return await self.async_step_import_matches()
+            return await self.async_step_no_devices()
         if user_input is not None:
             selected = user_input.get("devices", [])
             if selected and len(set(selected)) == len(selected) and set(selected) <= self._discovered.keys():
@@ -240,13 +292,49 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="no_devices", menu_options=["devices", "import_missing"]
         )
 
-    async def async_step_discovery_failed(self, user_input: Data | None = None) -> ConfigFlowResult:
+    async def async_step_discovery_failed(
+        self, user_input: Data | None = None, *, matched_existing: bool | None = None
+    ) -> ConfigFlowResult:
+        step = self.cur_step
+        if not await self._access():
+            return self.async_abort(reason="local_admin_required")
+        if current := self._updated_step(step):
+            return current
+        if matched_existing is None and step is not None and step.get("step_id") == "discovery_failed":
+            return step
+        options = ["devices", "import_missing"]
+        if matched_existing:
+            options.append("finish_import")
+        return self.async_show_menu(step_id="discovery_failed", menu_options=options)
+
+    async def async_step_import_matches(self, user_input: Data | None = None) -> ConfigFlowResult:
         step = self.cur_step
         if not await self._access():
             return self.async_abort(reason="local_admin_required")
         return self._updated_step(step) or self.async_show_menu(
-            step_id="discovery_failed", menu_options=["devices", "import_missing"]
+            step_id="import_matches", menu_options=["devices", "import_missing", "finish_import"]
         )
+
+    async def async_step_finish_import(self, user_input: Data | None = None) -> ConfigFlowResult:
+        step = self.cur_step
+        if not await self._access():
+            return self.async_abort(reason="local_admin_required")
+        async with self._credentials_lock:
+            if current := self._updated_step(step):
+                return current
+            imported = self._imported
+            self._imported = None
+            self._discovery_hosts = []
+            try:
+                entry = self._current()
+            except UnknownEntry:
+                entry = None
+            if entry is not None and imported is not None:
+                records = self._vault.records()
+                managed = self._managed_pins(records, frozenset(entry.data["device_keys"]))
+                if imported["accessories"].items() & managed.items() and self._valid_import_inventory(entry, records):
+                    return self.async_abort(reason="import_already_managed")
+            return self.async_abort(reason="verification_failed")
 
     async def async_step_policy(self, user_input: Data | None = None) -> ConfigFlowResult:
         step = self.cur_step
@@ -349,7 +437,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if current := self._updated_step(step):
                     return current
                 if imported is not None:
-                    return await self._stage_credentials(imported)
+                    return await self._stage_credentials(imported, from_export=True)
         return self._credential_export_form(errors)
 
     def _credential_export_form(self, errors: dict[str, str]) -> ConfigFlowResult:
@@ -420,8 +508,9 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def _stage_credentials(self, imported: Data) -> ConfigFlowResult:
+    async def _stage_credentials(self, imported: Data, *, from_export: bool = False) -> ConfigFlowResult:
         self._imported = imported
+        self._export_import = from_export
         try:
             return await self._credentials_ready()
         except (asyncio.CancelledError, UnknownFlow):
@@ -461,35 +550,51 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return results
             current = self._current()
             preferred_keys = frozenset(current.data["device_keys"]) if current else frozenset()
+            imported = cast(Data, self._imported)
+            partial = self._export_import and not self._selected_keys
+            selected = self._selected
+            if partial:
+                pins = imported["accessories"]
+                known_pins = self._managed_pins(self._vault.records(), preferred_keys)
+                eligible = pins.keys() - known_pins.keys()
+                selected = [device for device in selected if device.lower() in eligible]
+                if not selected:
+                    if self._only_managed_devices(self._selected, pins, known_pins):
+                        self._matched_existing_pins = {
+                            device.lower(): pins[device.lower()] for device in self._selected
+                        }
+                    return results
             async with controller_session(self.hass) as (controller, zc):
                 backend = HomeKitBackend(controller, zc)
                 operations = ProvisioningBackend(
                     backend.read_ha, backend.restore_missing, backend.inspect_recovery, backend.pairing_present
                 )
-                for identifier in self._selected:
+                for identifier in selected:
                     required_key = self._selected_keys.get(identifier)
                     revision = self._vault.revision_for_accessory(
                         identifier, preferred_keys=preferred_keys, required_key=required_key
                     )
                     try:
-                        async with asyncio.timeout(120):
-                            keys = await prepare(
-                                self.hass,
-                                self._vault,
-                                operations,
-                                [identifier],
-                                self._recovery_ids,
-                                cast(Data, self._imported),
-                                self._discovered,
-                                flow_id=self.flow_id,
-                                force_validate=self._force_validate,
-                                preserve_recovery=self.context.get("source") == "reauth",
-                                transition_confirmed=self._transition_confirmed,
-                                preferred_keys=preferred_keys,
-                                required_key=required_key,
-                            )
-                            results.extend(keys)
+                        keys = await prepare(
+                            self.hass,
+                            self._vault,
+                            operations,
+                            [identifier],
+                            self._recovery_ids,
+                            imported,
+                            self._discovered,
+                            flow_id=self.flow_id,
+                            force_validate=self._force_validate,
+                            preserve_recovery=self.context.get("source") == "reauth",
+                            transition_confirmed=self._transition_confirmed,
+                            preferred_keys=preferred_keys,
+                            required_key=required_key,
+                            verified_only=partial,
+                        )
+                        results.extend(keys)
                     except Exception as error:
+                        if partial:
+                            continue
                         # Keep a visible, resumable per-device failure while
                         # preserving every successful device and existing pin.
                         previous = self._vault.record_for_accessory(
@@ -512,7 +617,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             else "verification_failed"
                         )
                         key = record["target"]["entry_id"]
-                        if await self._vault.put(key, record, revision=revision):
+                        if await self._vault.put(key, record, revision=revision, new_accessory=previous is None):
                             results.append(key)
             return results
         except Exception:
@@ -550,6 +655,13 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raise SafetyFailure("verification_failed")
         return {"device_keys": all_keys, "pins": pins, "admin_pins": admin_pins}
 
+    def _valid_import_inventory(self, entry: ConfigEntry | None, records: dict[str, Record]) -> bool:
+        try:
+            self._inventory_data(entry, [], records)
+        except SafetyFailure:
+            return False
+        return True
+
     def _verification_failed(self, keys: list[str], records: dict[str, Record], *, reauth: bool) -> bool:
         missed = set(self._selected_keys.values()).difference(keys)
         if reauth:
@@ -573,11 +685,20 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="local_admin_required")
         self._ensure_open()
         keys = self._task.result()
-        if not keys:
+        if not keys and not self._matched_existing_pins:
             return self.async_abort(reason="verification_failed")
         try:
             current = self._current()
         except UnknownEntry:
+            return self.async_abort(reason="verification_failed")
+        if not keys:
+            records = self._vault.records()
+            configured = frozenset(current.data["device_keys"]) if current is not None else frozenset()
+            managed = self._managed_pins(records, configured)
+            if self._matched_existing_pins.items() <= managed.items() and self._valid_import_inventory(
+                current, records
+            ):
+                return self.async_abort(reason="import_already_managed")
             return self.async_abort(reason="verification_failed")
         runtime = getattr(current, "runtime_data", None)
         if runtime is not None and runtime.stopped:

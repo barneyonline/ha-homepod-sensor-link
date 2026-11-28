@@ -17,12 +17,13 @@ from unittest.mock import AsyncMock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from homeassistant.components.http.server import MAX_CLIENT_SIZE
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig
 
-from custom_components.homepod_sensor_link import config_flow, importer
+from custom_components.homepod_sensor_link import config_flow, importer, provisioning, vault as vault_module
 from custom_components.homepod_sensor_link.diagnostics import async_get_config_entry_diagnostics
 from custom_components.homepod_sensor_link.engine import SafetyFailure
 from custom_components.homepod_sensor_link.importer import MAX_IMPORT, MAX_RAW_IMPORT, parse_export
@@ -149,8 +150,8 @@ class IrestoreParserTests(unittest.TestCase):
         self.assertEqual(result["controllers"][0]["iOSPairingId"], "YWJj")
         self.assertEqual(next(iter(result["accessories"].values())), b"a".hex() * 32)
         data["General"][1]["v_Data"] = "ab" * 32
-        # A 64-character string is 64 bytes, not a 32-byte hexadecimal key.
-        self.reject(data, "irestore_controller_key_mismatch")
+        # This unlabeled 64-byte string cannot prove a controller or identify an accessory pin.
+        self.assertEqual(parse_export(json.dumps(data))["accessories"], {})
 
     def test_unrelated_categories_groups_and_deleted_records_are_discarded(self):
         data = dump()
@@ -195,6 +196,41 @@ class IrestoreParserTests(unittest.TestCase):
         partial["acct"] = "inconsistent-account"
         self.reject(data)
 
+    def test_unsupported_unclassified_record_does_not_block_valid_pairings(self):
+        source, accessory, _ = fixtures.export_fixture()
+        data = text_dump(source, accessory)
+        expected = parse_export(json.dumps(data))
+        for width in (36, 64):
+            data["General"].append(labeled_record("other-record", b"x" * width, "Unknown record"))
+        for width in (0, 1, 31, 33, 63, 65, 96):
+            paired = labeled_record("unusable-accessory", bytes(width), "Paired HomeKit Accessory")
+            paired["_fieldOrder"] += ",desc"
+            paired["_fieldTypes"] += ",string"
+            paired["desc"] = "HomeKit Pairing Identity"
+            data["General"].append(paired)
+        self.assertEqual(parse_export(json.dumps(data)), expected)
+
+    def test_unsupported_payload_still_requires_a_valid_account(self):
+        for label in ("Paired HomeKit Accessory", "Unknown record"):
+            data = dump()
+            expected = parse_export(json.dumps(data))
+            pairing = labeled_record("unusable-accessory", bytes(36), label)
+            pairing["_fieldTypes"] = pairing["_fieldTypes"].replace("int64,string", "int64,[]uint8", 1)
+            data["General"].append(pairing)
+            pairing["acct"] = b64(b"\xff")
+            self.assertEqual(parse_export(json.dumps(data)), expected)
+            pairing["v_Data"] = b64(bytes(64))
+            self.assertEqual(parse_export(json.dumps(data)), expected)
+            pairing["v_Data"] = b64(bytes(32))
+            self.reject(data)
+            pairing["v_Data"] = b64(bytes(36))
+            pairing["acct"] = "!invalid!"
+            self.reject(data)
+            del pairing["acct"]
+            pairing["_fieldOrder"] = pairing["_fieldOrder"].replace(",acct", "", 1)
+            pairing["_fieldTypes"] = pairing["_fieldTypes"].replace("int64,[]uint8", "int64", 1)
+            self.reject(data)
+
     def test_bluetooth_identifier_metadata_is_not_treated_as_a_pairing_key(self):
         data = dump()
         expected = parse_export(json.dumps(data))
@@ -238,17 +274,24 @@ class IrestoreParserTests(unittest.TestCase):
             self.reject({"General": [controller] * 1000})
             derive_public.assert_not_called()
 
-    def test_labeled_text_keys_still_reject_bad_keys_and_conflicting_pins(self):
+    def test_labeled_text_keys_still_reject_bad_controller_keys_and_conflicting_pins(self):
         source, accessory, _ = fixtures.export_fixture()
         for index, value, reason in (
             (0, f"{source['iOSDeviceLTSK']}+{source['iOSDeviceLTPK']}".encode(), "irestore_controller_key_mismatch"),
             (0, b"g" * 64 + b"+" + b"0" * 64, "irestore_unsupported_key_format"),
-            (1, b"g" * 64, "irestore_unsupported_key_format"),
-            (1, b"0" * 63 + b" ", "irestore_unsupported_key_format"),
         ):
             data = text_dump(source, accessory)
             data["General"][index]["v_Data"] = b64(value)
             self.reject(data, reason)
+        data = text_dump(source, accessory)
+        data["General"].append(labeled_record("bad-identity", bytes(64), "HomeKit Pairing Identity"))
+        self.reject(data, "irestore_controller_key_mismatch")
+        for value in (b"g" * 64, b"0" * 63 + b" "):
+            data = text_dump(source, accessory)
+            data["General"][1]["v_Data"] = b64(value)
+            self.assertEqual(parse_export(json.dumps(data))["accessories"], {})
+            del data["General"][0]
+            self.reject(data, "irestore_no_controller")
         data = text_dump(source, accessory)
         conflicting = deepcopy(data["General"][1])
         conflicting["v_Data"] = b64((bytes(32).hex()).encode())
@@ -289,7 +332,7 @@ class IrestoreParserTests(unittest.TestCase):
             del data["General"][1][field]
             self.reject(data)
 
-    def test_malformed_base64_utf8_identifiers_lengths_and_key_pairs_fail_closed(self):
+    def test_malformed_base64_utf8_identifiers_and_key_pairs_fail_closed(self):
         for field in ("acct", "agrp", "v_Data"):
             for value in (None, "!invalid!", "YQ", "YQ==\n", "é"):
                 data = dump(byte_account=True, byte_group=True)
@@ -299,10 +342,6 @@ class IrestoreParserTests(unittest.TestCase):
             data = dump(byte_account=True)
             data["General"][0]["acct"] = b64(value)
             self.reject(data)
-        for length in (0, 1, 31, 33, 63, 65, 96):
-            data = dump()
-            data["General"][1]["v_Data"] = b64(bytes(length))
-            self.reject(data, "irestore_unsupported_key_format")
         data = dump()
         data["General"][0]["v_Data"] = b64(bytes(64))
         self.reject(data, "irestore_controller_key_mismatch")
@@ -484,6 +523,8 @@ class IrestoreReductionTests(unittest.TestCase):
         paired["_fieldOrder"] += ",desc"
         paired["_fieldTypes"] += ",string"
         paired["desc"] = "HomeKit Pairing Identity"
+        metadata = labeled_record("other-record", b"x" * 36, "Unknown record")
+        data["General"].append(metadata)
         expected = parse_export(json.dumps(dump(identity, accessory)))
         self.assertEqual(parse_export(json.dumps(data)), expected)
         with TemporaryDirectory() as directory:
@@ -497,7 +538,7 @@ class IrestoreReductionTests(unittest.TestCase):
             result = self.run_reducer(source)
             self.assertEqual(result.returncode, 0, result.stderr)
             (output,) = source.parent.glob("homepod-irestore-*.json")
-            self.assertEqual(json.loads(output.read_bytes()), {"General": data["General"][:2]})
+            self.assertEqual(json.loads(output.read_bytes()), {"General": [*data["General"][:2], metadata]})
             self.assertEqual(parse_export(output.read_bytes()), expected)
 
     def test_reducer_rejects_malformed_metadata_before_skipping_suffixed_bluetooth_row(self):
@@ -753,7 +794,16 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handlers_waiting_for_access_return_the_new_step(self):
         async with self.flow_environment():
-            for name in ("devices", "import_missing", "policy", "reauth_confirm", "transition"):
+            for name in (
+                "devices",
+                "discovery_failed",
+                "import_missing",
+                "import_matches",
+                "finish_import",
+                "policy",
+                "reauth_confirm",
+                "transition",
+            ):
                 flow = self.flow()
                 flow.cur_step = flow.async_show_form(step_id="credential_export")
                 current = flow.async_show_form(step_id="transition")
@@ -1117,14 +1167,18 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_accessory_record_has_specific_error_when_resuming(self):
         flow = self.flow()
         identifier = self.target["accessory_id"]
-        controller = dump(self.source, self.accessory)["General"][0]
         async with self.flow_environment() as backend:
             await flow.async_step_user()
             await flow.async_step_devices({"devices": [identifier]})
             await flow.async_step_policy({"recovery_devices": [identifier]})
             result = await self.finish_flow(
                 flow,
-                await flow.async_step_credential_export({"credential_export": json.dumps({"General": [controller]})}),
+                await flow.async_step_credential_manual(
+                    {
+                        "controller_id": self.source["iOSPairingId"],
+                        "controller_private_key": self.source["iOSDeviceLTSK"],
+                    }
+                ),
             )
             self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
             config = fixtures.entry(result["data"])
@@ -1149,15 +1203,514 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         async with self.flow_environment(backend):
             await flow.async_step_user()
             flow._selected = flow._recovery_ids = [self.target["accessory_id"]]
-            await self.finish_flow(
+            result = await self.finish_flow(
                 flow,
                 await flow.async_step_credential_export(
                     {"credential_export": json.dumps(dump(self.source, self.accessory))}
                 ),
             )
-        saved = list(self.vault.records().values())[0]
-        self.assertEqual(saved["phase"], "needs_credentials")
-        self.assertNotIn("source", saved["target"])
+        self.assertEqual(result["reason"], "verification_failed")
+        self.assertEqual(self.vault.records(), {})
         backend.read_ha.assert_not_called()
         backend.restore_missing.assert_not_called()
         self.assertIsNone(flow._imported)
+
+    async def test_export_adds_only_verified_homepods_and_reimport_skips_existing_pins(self):
+        ready = self.target["accessory_id"]
+        deferred = "disposable-deferred"
+        missing = "disposable-missing"
+        offline = "disposable-offline"
+        first_selection = [ready, missing, deferred, offline]
+        found = {identifier: {"name": identifier} for identifier in first_selection}
+        data = text_dump(self.source, self.accessory)
+        for device in (deferred, offline):
+            data["General"].append(labeled_record(device, bytes(32), "Paired HomeKit Accessory: disposable"))
+        content = json.dumps(data)
+
+        async def inspect(target):
+            if target["accessory_id"] == deferred:
+                raise SafetyFailure("source_not_admin")
+            if target["accessory_id"] == offline:
+                raise OSError()
+            return {"recovery_admin_verified": True}
+
+        async with self.flow_environment() as backend:
+            with patch.object(config_flow, "discover_devices", AsyncMock(return_value=found)):
+                first = self.flow()
+                await first.async_step_user()
+                await first.async_step_devices({"devices": first_selection})
+                await first.async_step_policy({"recovery_devices": first_selection})
+                backend.inspect_recovery.side_effect = inspect
+                result = await self.finish_flow(
+                    first, await first.async_step_credential_export({"credential_export": content})
+                )
+                self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+                (first_key,) = result["data"]["device_keys"]
+                records = self.vault.records()
+                self.assertEqual(set(records), {first_key})
+                original = records[first_key]
+                self.assertEqual(original["target"]["accessory_id"], ready)
+
+                entry = fixtures.entry(result["data"])
+                self.hass.config_entries._entries[entry.entry_id] = entry
+
+                async def accept_inventory(build):
+                    saved = self.vault.records()
+                    self.hass.config_entries.async_update_entry(entry, data=build(saved))
+                    return saved
+
+                entry.runtime_data = SimpleNamespace(
+                    stopped=False, accept_inventory=AsyncMock(side_effect=accept_inventory)
+                )
+                backend.inspect_recovery.reset_mock(side_effect=True)
+                second = self.flow("reconfigure", entry)
+                await second.async_step_devices({"devices": [ready, deferred, missing]})
+                await second.async_step_policy({"recovery_devices": [deferred]})
+                result = await self.finish_flow(
+                    second, await second.async_step_credential_export({"credential_export": content})
+                )
+                self.assertEqual(result["reason"], "reconfigure_successful")
+                self.assertEqual(len(entry.data["device_keys"]), 2)
+                records = self.vault.records()
+                self.assertEqual(records[first_key], original)
+                self.assertEqual({record["target"]["accessory_id"] for record in records.values()}, {ready, deferred})
+                backend.inspect_recovery.assert_awaited_once()
+                self.assertEqual(backend.inspect_recovery.await_args.args[0]["accessory_id"], deferred)
+
+                repeated = self.flow("reconfigure", entry)
+                await repeated.async_step_devices({"devices": [ready, deferred]})
+                await repeated.async_step_policy({"recovery_devices": []})
+                result = await self.finish_flow(
+                    repeated, await repeated.async_step_credential_export({"credential_export": content})
+                )
+                self.assertEqual(result["reason"], "import_already_managed")
+                self.assertEqual(self.vault.records(), records)
+                entry.runtime_data.accept_inventory.assert_awaited_once()
+                backend.inspect_recovery.assert_awaited_once()
+                backend.restore_missing.assert_not_called()
+
+    async def test_active_homepods_make_a_repeat_export_a_read_only_noop(self):
+        record = deepcopy(self.record)
+        record.update(phase="active", commissioned=True)
+        record.pop("authorised_boot")
+        await self.vault.put(self.key, record)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        content = json.dumps(text_dump(self.source, self.accessory))
+
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            self.assertEqual((await flow.async_step_devices())["step_id"], "no_devices")
+            await flow.async_step_import_missing()
+            result = await flow.async_step_credential_export({"credential_export": content})
+            self.assertEqual(result["reason"], "import_already_managed")
+            self.assertIsNone(flow._imported)
+
+            unrelated = {"disposable-unrelated-homepod": {"name": "Unrelated HomePod"}}
+            with patch.object(config_flow, "discover_devices", AsyncMock(return_value=unrelated)):
+                flow = self.flow("reconfigure", entry)
+                await flow.async_step_credentials()
+                result = await flow.async_step_credential_export({"credential_export": content})
+                self.assertEqual(result["reason"], "import_already_managed")
+
+            with patch.object(config_flow, "discover_devices", AsyncMock(side_effect=OSError())):
+                flow = self.flow("reconfigure", entry)
+                await flow.async_step_credentials()
+                result = await flow.async_step_credential_export({"credential_export": content})
+                self.assertEqual(result["reason"], "import_already_managed")
+                self.assertIsNone(flow._imported)
+
+            different = deepcopy(self.accessory)
+            different["accessory_key"] = bytes(32).hex()
+            controller_only = {"General": text_dump(self.source, self.accessory)["General"][:1]}
+            for data in (text_dump(self.source, different), controller_only):
+                flow = self.flow("reconfigure", entry)
+                await flow.async_step_credentials()
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                self.assertEqual(result["step_id"], "no_devices")
+        backend.inspect_recovery.assert_not_called()
+        self.assertEqual(self.vault.records(), {self.key: record})
+
+    async def test_repeat_mixed_export_can_finish_without_changes_or_search_again(self):
+        record = deepcopy(self.record)
+        record.update(phase="active", commissioned=True)
+        record.pop("authorised_boot")
+        await self.vault.put(self.key, record)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        data = text_dump(self.source, self.accessory)
+        data["General"].extend(
+            (
+                labeled_record("disposable-tv", b"a" * 64, "Paired HomeKit Accessory"),
+                labeled_record("disposable-socket", b"b" * 64, "Paired HomeKit Accessory"),
+                labeled_record("other-record", b"x" * 36, "Unknown record"),
+            )
+        )
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            await flow.async_step_credentials()
+            choices = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+            self.assertEqual(choices["step_id"], "import_matches")
+            self.assertEqual(choices["menu_options"], ["devices", "import_missing", "finish_import"])
+            self.assertEqual((await flow.async_step_devices())["step_id"], "import_matches")
+            self.assertIsNotNone(flow._imported)
+            result = await flow.async_step_finish_import()
+            self.assertEqual(result["reason"], "import_already_managed")
+            self.assertIsNone(flow._imported)
+        backend.inspect_recovery.assert_not_called()
+        self.assertEqual(self.vault.records(), {self.key: record})
+
+    async def test_entry_removed_during_export_discovery_discards_staged_credentials(self):
+        entry = fixtures.entry({"device_keys": []})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        identifier = self.target["accessory_id"]
+        exported = {
+            identifier: {
+                **self.source,
+                "AccessoryPairingID": identifier,
+                "AccessoryLTPK": self.target["accessory_key"],
+                "AccessoryIP": "192.0.2.1",
+            }
+        }
+
+        async def remove_entry(_hass, *, hosts):
+            self.assertEqual(hosts, ["192.0.2.1"])
+            del self.hass.config_entries._entries[entry.entry_id]
+            return {}
+
+        async with self.flow_environment() as backend:
+            with patch.object(config_flow, "discover_devices", remove_entry):
+                flow = self.flow("reconfigure", entry)
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(exported)})
+                self.assertEqual(result["reason"], "verification_failed")
+                self.assertIsNone(flow._imported)
+                self.assertEqual(flow._discovery_hosts, [])
+        backend.inspect_recovery.assert_not_called()
+        self.assertEqual(self.vault.records(), {})
+
+    async def test_finish_mixed_export_rechecks_that_a_matching_homepod_is_still_managed(self):
+        record = deepcopy(self.record)
+        record.update(phase="active", commissioned=True)
+        record.pop("authorised_boot")
+        data = text_dump(self.source, self.accessory)
+        data["General"].append(labeled_record("disposable-unresolved", bytes(32), "Paired HomeKit Accessory"))
+
+        async with self.flow_environment() as backend:
+            for changed in ("removed_device", "removed_entry", "unloading"):
+                await self.vault.put(self.key, record)
+                entry = fixtures.entry({"device_keys": [self.key]})
+                self.hass.config_entries._entries[entry.entry_id] = entry
+                flow = self.flow("reconfigure", entry)
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                self.assertEqual(result["step_id"], "import_matches")
+                if changed == "unloading":
+                    entry._async_set_state(self.hass, ConfigEntryState.UNLOAD_IN_PROGRESS, None)
+                else:
+                    await self.vault.remove(self.key)
+                if changed == "removed_entry":
+                    del self.hass.config_entries._entries[entry.entry_id]
+                elif changed == "removed_device":
+                    self.hass.config_entries.async_update_entry(entry, data={"device_keys": []})
+                result = await flow.async_step_finish_import()
+                self.assertEqual(result["reason"], "verification_failed")
+                self.assertIsNone(flow._imported)
+        backend.inspect_recovery.assert_not_called()
+
+    async def test_repeat_export_rejects_vault_pins_that_differ_from_configured_pins(self):
+        record = deepcopy(self.record)
+        record.update(phase="active", commissioned=True)
+        record.pop("authorised_boot")
+        original_pin = fixtures.public_targets([record["target"]])[0]
+        entry = fixtures.entry({"device_keys": [self.key], "pins": {self.key: original_pin}})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+
+        changed_accessory = deepcopy(self.accessory)
+        changed_accessory["accessory_key"] = bytes(32).hex()
+        record["target"]["accessory_key"] = changed_accessory["accessory_key"]
+        record["target"]["pairing"]["AccessoryLTPK"] = changed_accessory["accessory_key"]
+        await self.vault.put(self.key, record)
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            content = json.dumps(text_dump(self.source, changed_accessory))
+            result = await flow.async_step_credential_export({"credential_export": content})
+            self.assertEqual(result["reason"], "verification_failed")
+            self.assertIsNone(flow._imported)
+        backend.inspect_recovery.assert_not_called()
+        self.assertEqual(entry.data["pins"][self.key], original_pin)
+
+    async def test_selected_repeat_rechecks_that_the_prepared_match_is_still_managed(self):
+        await self.vault.put(self.key, self.record)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        identifier = self.target["accessory_id"]
+        content = json.dumps(text_dump(self.source, self.accessory))
+
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            await flow.async_step_devices({"devices": [identifier]})
+            await flow.async_step_policy({"recovery_devices": []})
+            with patch.object(flow, "async_step_verify", AsyncMock()):
+                await flow.async_step_credential_export({"credential_export": content})
+            await flow._task
+            await self.vault.remove(self.key)
+            self.hass.config_entries.async_update_entry(entry, data={"device_keys": []})
+            result = await flow.async_step_finish()
+            self.assertEqual(result["reason"], "verification_failed")
+        backend.inspect_recovery.assert_not_called()
+
+    async def test_unprepared_selection_does_not_report_that_the_import_is_already_managed(self):
+        ready = self.target["accessory_id"]
+        new = "disposable-new-homepod"
+        record = deepcopy(self.record)
+        record.update(phase="active", commissioned=True)
+        record.pop("authorised_boot")
+        await self.vault.put(self.key, record)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        found = {identifier: {"name": identifier} for identifier in (ready, new)}
+        async with self.flow_environment() as backend:
+            with (
+                patch.object(config_flow, "discover_devices", AsyncMock(side_effect=lambda _: found.copy())),
+                patch.object(self.vault, "_commit", AsyncMock(side_effect=OSError())),
+            ):
+                for width in (36, 32):
+                    data = text_dump(self.source, self.accessory)
+                    data["General"].append(labeled_record(new, bytes(width), "Paired HomeKit Accessory"))
+                    flow = self.flow("reconfigure", entry)
+                    await flow.async_step_devices({"devices": [new]})
+                    await flow.async_step_policy({"recovery_devices": [new]})
+                    result = await self.finish_flow(
+                        flow, await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                    )
+                    self.assertEqual(result["reason"], "verification_failed")
+        backend.inspect_recovery.assert_awaited_once()
+        self.assertEqual(self.vault.records(), {self.key: record})
+
+    async def test_discovery_without_a_new_homepod_preserves_staged_export_for_retry(self):
+        ready = self.target["accessory_id"]
+        new = "disposable-new-homepod"
+        record = deepcopy(self.record)
+        record.pop("authorised_boot")
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        data = text_dump(self.source, self.accessory)
+        data["General"].append(labeled_record(new, bytes(32), "Paired HomeKit Accessory"))
+        unrelated = "disposable-unrelated-homepod"
+        found = {identifier: {"name": identifier} for identifier in (ready, new, unrelated)}
+
+        async with self.flow_environment() as backend:
+            for phase, error in (("active", True), ("active", False), ("prepared", False)):
+                record.update(phase=phase, commissioned=phase == "active", cancelled=phase == "prepared")
+                await self.vault.put(self.key, record)
+                first_browse = (
+                    OSError() if error else {identifier: found[identifier] for identifier in (ready, unrelated)}
+                )
+                step = "discovery_failed" if error else "import_matches"
+                discover = AsyncMock(side_effect=[first_browse, found.copy()])
+                with patch.object(config_flow, "discover_devices", discover):
+                    flow = self.flow("reconfigure", entry)
+                    await flow.async_step_credentials()
+                    result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                    self.assertEqual(result["step_id"], step)
+                    self.assertIn("devices", result["menu_options"])
+                    self.assertIn("finish_import", result["menu_options"])
+                    if error:
+                        flow.cur_step = result
+                        self.assertIs(await flow.async_step_discovery_failed(), result)
+                    result = await flow.async_step_devices()
+                    self.assertEqual(result["step_id"], "devices")
+                    self.assertEqual(set(flow._discovered), {new})
+                    self.assertIsNotNone(flow._imported)
+        backend.inspect_recovery.assert_not_called()
+
+    async def test_repeat_export_preserves_paused_setup_until_explicit_resume(self):
+        identifier = self.target["accessory_id"]
+        self.record["flow_id"] = "interrupted-setup"
+        await self.vault.put(self.key, self.record)
+
+        async def paste(source):
+            content = json.dumps(text_dump(source, self.accessory))
+            flow = self.flow()
+            await flow.async_step_user()
+            await flow.async_step_devices({"devices": [identifier]})
+            await flow.async_step_policy({"recovery_devices": []})
+            return await self.finish_flow(flow, await flow.async_step_credential_export({"credential_export": content}))
+
+        async def rename_during_read(*args, **kwargs):
+            await self.vault.rename(self.key, "Renamed HomePod")
+            return {"temperature": 20, "humidity": 40}
+
+        async with self.flow_environment() as backend:
+            self.assertEqual((await paste(self.source))["reason"], "verification_failed")
+            self.assertEqual(self.vault.records(), {self.key: self.record})
+            await self.vault.pause_flow("interrupted-setup")
+            paused = self.vault.records()
+            different, _, _ = fixtures.export_fixture()
+            different["iOSPairingId"] = "disposable-other-owner"
+            self.assertEqual((await paste(different))["reason"], "verification_failed")
+            backend.inspect_recovery.assert_not_called()
+
+            backend.inspect_recovery.side_effect = SafetyFailure("source_not_admin")
+            self.assertEqual((await paste(self.source))["reason"], "verification_failed")
+            backend.inspect_recovery.assert_awaited_once()
+            self.assertEqual(self.vault.records(), paused)
+
+            backend.inspect_recovery.side_effect = None
+            backend.read_ha.side_effect = rename_during_read
+            self.assertEqual((await paste(self.source))["reason"], "verification_failed")
+            paused[self.key]["name"] = "Renamed HomePod"
+            self.assertEqual(self.vault.records(), paused)
+
+            backend.read_ha.side_effect = None
+            result = await paste(self.source)
+            self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+            self.assertEqual(result["data"]["device_keys"], [self.key])
+            self.assertEqual(backend.inspect_recovery.await_count, 3)
+            self.assertEqual(self.vault.records(), paused)
+            await self.provisioner.inspect(self.key)
+            self.backend.restore_missing.assert_not_called()
+
+    async def test_concurrent_bulk_and_manual_setup_reserve_only_one_record_per_accessory(self):
+        identifier = self.target["accessory_id"]
+        data = parse_export(json.dumps(text_dump(self.source, self.accessory)))
+        earlier_probe = asyncio.Event()
+        finish_earlier_probe = asyncio.Event()
+
+        async def inspect(_target):
+            if not earlier_probe.is_set():
+                earlier_probe.set()
+                await asyncio.wait_for(finish_earlier_probe.wait(), 2)
+            return {"recovery_admin_verified": True}
+
+        async with self.flow_environment() as backend:
+            backend.inspect_recovery.side_effect = inspect
+            manual, bulk = self.flow(), self.flow()
+            for label, flow in (("manual", manual), ("bulk", bulk)):
+                flow.flow_id = label
+                await flow._access()
+                flow._selected = [identifier]
+                flow._recovery_ids = []
+                flow._discovered = {identifier: {"name": "Disposable HomePod"}}
+                flow._imported = data
+            bulk._export_import = True
+            pending = asyncio.create_task(manual._prepare())
+            try:
+                await asyncio.wait_for(earlier_probe.wait(), 2)
+                keys = await bulk._prepare()
+            finally:
+                finish_earlier_probe.set()
+                duplicate = await pending
+        self.assertEqual(backend.inspect_recovery.await_count, 2)
+        self.assertEqual(duplicate, [])
+        self.assertEqual(list(self.vault.records()), keys)
+        self.assertEqual(len(keys), 1)
+
+    async def test_probe_deadline_skips_unreachable_homepod_without_losing_a_slow_journal_write(self):
+        ready = self.target["accessory_id"]
+        slow = "disposable-slow-journal"
+        offline = "disposable-unreachable-homepod"
+        selected = [ready, offline, slow]
+        found = {identifier: {"name": identifier} for identifier in selected}
+        data = text_dump(self.source, self.accessory)
+        for identifier in (slow, offline):
+            data["General"].append(labeled_record(identifier, bytes(32), "Paired HomeKit Accessory"))
+        writing = asyncio.Event()
+        release = threading.Event()
+        write = vault_module._write
+        probe_timeout = 0.05
+
+        async def inspect(target):
+            if target["accessory_id"] == offline:
+                await asyncio.Event().wait()
+            return {"recovery_admin_verified": True}
+
+        def write_after_deadline(config_dir, data):
+            if len(data["records"]) == 2:
+                self.hass.loop.call_soon_threadsafe(writing.set)
+                self.assertTrue(release.wait(5))
+            write(config_dir, data)
+
+        async with self.flow_environment() as backend:
+            backend.inspect_recovery.side_effect = inspect
+            with (
+                patch.object(config_flow, "discover_devices", AsyncMock(return_value=found)),
+                patch.object(provisioning, "PREPARATION_PROBE_TIMEOUT", probe_timeout),
+                patch.object(vault_module, "_write", write_after_deadline),
+            ):
+                flow = self.flow()
+                await flow.async_step_user()
+                await flow.async_step_devices({"devices": selected})
+                await flow.async_step_policy({"recovery_devices": []})
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                try:
+                    await asyncio.wait_for(writing.wait(), 5)
+                    await asyncio.sleep(probe_timeout * 2)
+                finally:
+                    release.set()
+                result = await self.finish_flow(flow, result)
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        records = self.vault.records()
+        self.assertEqual(set(result["data"]["device_keys"]), set(records))
+        self.assertEqual({record["target"]["accessory_id"] for record in records.values()}, {ready, slow})
+        backend.restore_missing.assert_not_called()
+
+    async def test_bulk_import_can_retry_an_existing_unverified_record_with_its_original_pin(self):
+        record = deepcopy(self.record)
+        record["phase"] = "needs_credentials"
+        record["target"].pop("source")
+        record.pop("source_pin")
+        await self.vault.put(self.key, record)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        identifier = self.target["accessory_id"]
+        valid = text_dump(self.source, self.accessory)
+        mismatch = deepcopy(valid)
+        mismatch["General"][1]["v_Data"] = b64(b"0" * 64)
+        async with self.flow_environment() as backend:
+            for data, expected in ((mismatch, []), (valid, [self.key])):
+                flow = self.flow("reconfigure", entry)
+                await flow.async_step_devices({"devices": [identifier]})
+                await flow.async_step_policy({"recovery_devices": [identifier]})
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
+                if result["type"] == FlowResultType.SHOW_PROGRESS:
+                    await result["progress_task"]
+                self.assertEqual(flow._task.result(), expected)
+            backend.inspect_recovery.assert_awaited_once()
+        self.assertEqual(self.vault.records()[self.key]["phase"], "prepared")
+        self.assertEqual(self.vault.records()[self.key]["target"]["ha_id"], record["target"]["ha_id"])
+
+    async def test_cancelled_unverified_device_requires_targeted_resume(self):
+        record = deepcopy(self.record)
+        record["phase"] = "needs_credentials"
+        record["target"].pop("source")
+        record.pop("source_pin")
+        await self.vault.put(self.key, record)
+        await self.provisioner.cancel(self.key)
+        saved = self.vault.records()
+        entry = fixtures.entry({"device_keys": [self.key]})
+        entry.runtime_data = SimpleNamespace(stopped=False, records=saved)
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        identifier = self.target["accessory_id"]
+        content = json.dumps(text_dump(self.source, self.accessory))
+
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            await flow.async_step_devices({"devices": [identifier]})
+            await flow.async_step_policy({"recovery_devices": [identifier]})
+            result = await self.finish_flow(
+                flow, await flow.async_step_credential_export({"credential_export": content})
+            )
+            self.assertEqual(result["reason"], "verification_failed")
+            self.assertEqual(self.vault.records(), saved)
+            backend.inspect_recovery.assert_not_called()
+
+            resume = self.flow("reconfigure", entry)
+            await resume.async_step_manage({"device": self.key})
+            result = await resume.async_step_manage_resume({})
+            self.assertEqual(result["step_id"], "credentials")
+            await resume.async_step_credential_export({"credential_export": content})
+            self.assertEqual(await resume._task, [self.key])
+            backend.inspect_recovery.assert_awaited_once()
+        resumed = self.vault.record(self.key)
+        self.assertEqual(resumed["phase"], "prepared")
+        self.assertFalse(resumed["cancelled"])
