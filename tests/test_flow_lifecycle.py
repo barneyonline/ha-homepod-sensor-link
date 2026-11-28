@@ -158,6 +158,8 @@ class FlowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "devices",
             "no_devices",
             "discovery_failed",
+            "import_matches",
+            "finish_import",
             "policy",
             "credentials",
             "import_missing",
@@ -269,16 +271,20 @@ class FlowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         active = deepcopy(self.record)
         active["phase"] = "active"
         await self.vault.put(self.key, active)
+        entry = fixtures.entry({"device_keys": [self.key]})
+        self.hass.config_entries._entries[entry.entry_id] = entry
         async with self.flow_environment():
-            flow = self.flow("reconfigure")
+            flow = self.flow("reconfigure", entry)
             result = await flow.async_step_devices()
             self.assertEqual(result["step_id"], "no_devices")
             choice = result["data_schema"]({"next_step_id": "import_missing"})
             result = await getattr(flow, "async_step_" + choice["next_step_id"])()
             self.assertEqual(result["step_id"], "credential_export")
             found = {"missing-homepod": {"name": "Missing HomePod"}}
+            exported = deepcopy(self.export)
+            exported["accessories"].append({"AccessoryPairingID": "missing-homepod", "AccessoryLTPK": bytes(32).hex()})
             with patch.object(flow_module, "discover_devices", AsyncMock(return_value=found)):
-                result = await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+                result = await flow.async_step_credential_export({"credential_export": json.dumps(exported)})
             self.assertEqual(result["step_id"], "devices")
             self.assertEqual(result["data_schema"]({})["devices"], ["missing-homepod"])
 

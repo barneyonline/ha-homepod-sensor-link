@@ -233,10 +233,17 @@ class Vault:
         async with self.lock:
             yield
 
-    async def put(self, key: str, record: Record, *, revision: object | None = None) -> bool:
+    async def put(
+        self, key: str, record: Record, *, revision: object | None = None, new_accessory: bool = False
+    ) -> bool:
         async with self._exclusive_write():
             records = self.data["records"]
             if revision is not None and records.get(key) != revision:
+                return False
+            if (
+                new_accessory
+                and self._record_for_accessory(record["target"]["accessory_id"], frozenset(), None) is not None
+            ):
                 return False
             # Vault-owned entries are replaced under the lock. Shared records
             # and states stay unchanged until the executor finishes serializing.
