@@ -24,6 +24,30 @@ All notable changes to this project will be documented in this file.
 
 - None
 
+## v1.4.1 - 2026-11-29
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Import usable HomeKit pairing credentials from irestore exports that also contain unsupported records. (#40)
+- Add selected HomePods whose identity and administrator credentials pass verification, even when other devices in the same import cannot be verified. (#40)
+- Skip HomePods that are already managed when their saved identity matches, and keep Search again available for unresolved devices. (#40)
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- Set the integration manifest and project version to `1.4.1`.
+
 ## v1.4.0 - 2026-11-28
 
 ### 🚧 Breaking changes
