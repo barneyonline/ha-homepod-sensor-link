@@ -11,9 +11,9 @@ import asyncio
 from copy import deepcopy
 import uuid
 
-from aiohomekit.exceptions import UnpairedError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .backend import ListPairingsPermissionDenied
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused
 
 BOOT = "homepod_sensor_link.boot"
@@ -134,8 +134,7 @@ async def prepare(
                 try:
                     try:
                         await backend.inspect_recovery(trial)
-                    except UnpairedError:
-                        # aiohomekit uses UnpairedError for a List Pairings permission denial.
+                    except ListPairingsPermissionDenied:
                         continue
                     await backend.read_ha(trial, source=True)
                 except SafetyFailure:

@@ -32,6 +32,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, canonical
 
 
+# aiohomekit reports a List Pairings permission denial as UnpairedError.
+ListPairingsPermissionDenied = UnpairedError
+
+
 class AccessoryIdMismatch(SafetyFailure):
     """The contacted endpoint belongs to a different accessory ID."""
 
@@ -206,7 +210,7 @@ class HomeKitBackend:
                     with suppress(Exception):
                         transport.close()
                 # A List Pairings denial permits trying another controller only after clean shutdown.
-                if primary_error is not None and not isinstance(primary_error, UnpairedError):
+                if primary_error is not None and not isinstance(primary_error, ListPairingsPermissionDenied):
                     raise primary_error from None
                 # Cleanup alone is not evidence permitting a pairing write.
                 raise OSError("session_cleanup_failed") from None
