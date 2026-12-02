@@ -13,6 +13,7 @@ import uuid
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .backend import ListPairingsPermissionDenied
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused
 
 BOOT = "homepod_sensor_link.boot"
@@ -131,7 +132,10 @@ async def prepare(
                     continue
                 trial = {**target, "source": candidate}
                 try:
-                    await backend.inspect_recovery(trial)
+                    try:
+                        await backend.inspect_recovery(trial)
+                    except ListPairingsPermissionDenied:
+                        continue
                     await backend.read_ha(trial, source=True)
                 except SafetyFailure:
                     continue

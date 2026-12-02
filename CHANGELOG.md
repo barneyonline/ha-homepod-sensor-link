@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- Try the next controller in an import when a HomePod denies the current controller permission to list pairings. (#42)
 
 ### 🔧 Improvements
 
