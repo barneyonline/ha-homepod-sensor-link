@@ -7,10 +7,13 @@ import json
 import logging
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiohomekit.controller.ip.pairing import IpPairing
+from aiohomekit.exceptions import UnpairedError
+from aiohomekit.protocol.tlv import TLV
 from homeassistant.config_entries import ConfigEntry, ConfigEntries
 from homeassistant.core import HomeAssistant, CoreState
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -282,14 +285,17 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         pairing.add_pairing.assert_awaited_once()
 
     async def test_read_only_matching_is_bounded_and_no_pairing_writes(self):
-        other = fixture(1)[0]["source"]
+        rejected = {**fixture(1)[0]["source"], "iOSPairingId": "disposable-rejected"}
+        wrong_layout = {**fixture(2)[0]["source"], "iOSPairingId": "disposable-layout"}
         imported = {
-            "controllers": [other, self.source],
+            "controllers": [rejected, wrong_layout, self.source],
             "accessories": {self.target["accessory_id"]: self.target["accessory_key"]},
         }
         backend = SimpleNamespace(
-            read_ha=AsyncMock(return_value={"temperature": 20, "humidity": 40}),
-            inspect_recovery=AsyncMock(side_effect=[SafetyFailure(), {"recovery_admin_verified": True}]),
+            read_ha=AsyncMock(
+                side_effect=[SafetyFailure("sensor_layout_changed"), {"temperature": 20, "humidity": 40}]
+            ),
+            inspect_recovery=AsyncMock(side_effect=[SafetyFailure(), {}, {}]),
             restore_missing=AsyncMock(),
         )
         found = {
@@ -298,10 +304,23 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
                 "endpoint": {"AccessoryIP": "192.0.2.1", "AccessoryPort": 12345},
             }
         }
+        for failed_stage, error in (("inspect_recovery", OSError()), ("read_ha", UnpairedError("Sensor read failed"))):
+            with self.subTest(failed_stage=failed_stage):
+                failing = SimpleNamespace(
+                    inspect_recovery=AsyncMock(), read_ha=AsyncMock(), restore_missing=AsyncMock()
+                )
+                getattr(failing, failed_stage).side_effect = error
+                with self.assertRaises(type(error)):
+                    await prepare(self.hass, self.vault, failing, list(found), list(found), imported, found)
+                failing.inspect_recovery.assert_awaited_once()
+                failing.restore_missing.assert_not_called()
+                self.assertEqual(self.vault.records(), {})
         keys = await prepare(self.hass, self.vault, backend, list(found), list(found), imported, found)
         record = self.vault.records()[keys[0]]
         self.assertEqual(record["target"]["source"], self.source)
         self.assertTrue(record["target"]["recovery"])
+        self.assertEqual(backend.inspect_recovery.await_count, 3)
+        self.assertEqual(backend.read_ha.await_count, 2)
         backend.restore_missing.assert_not_called()
         private = Path(self.directory.name) / DATA_FILE
         self.assertEqual(private.stat().st_mode & 0o777, 0o600)
@@ -441,6 +460,62 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.vault.records()[key]["phase"], "prepared")
             backend.restore_missing.assert_not_called()
             self.assertIsNone(flow._imported)
+
+    async def test_export_tries_next_controller_after_list_pairings_permission_rejection(self):
+        regular = fixture(1)[0]["source"]
+        export = {**self.export, "controllers": [regular, self.source]}
+        denied = [(TLV.kTLVType_State, TLV.M2), (TLV.kTLVType_Error, TLV.kTLVError_Authentication)]
+        allowed = [
+            (TLV.kTLVType_State, TLV.M2),
+            (TLV.kTLVType_Identifier, self.source["iOSPairingId"].encode()),
+            (TLV.kTLVType_PublicKey, bytes.fromhex(self.source["iOSDeviceLTPK"])),
+            (TLV.kTLVType_Permissions, b"\x01"),
+        ]
+        characteristics = [
+            {"type": "10", "iid": 2, "perms": ["pr"]},
+            {"type": "11", "iid": 3, "perms": ["pr"]},
+        ]
+        attempts = []
+        add_pairing = AsyncMock()
+
+        def make_pairing(_controller, data):
+            identifier = data["iOSPairingId"]
+            attempts.append(identifier)
+            pairing = SimpleNamespace(
+                _ensure_connected=AsyncMock(),
+                shutdown=AsyncMock(),
+                connection=SimpleNamespace(
+                    last_connector_error=None,
+                    post_tlv=AsyncMock(return_value=denied if identifier == regular["iOSPairingId"] else allowed),
+                ),
+                list_accessories_and_characteristics=AsyncMock(
+                    return_value=[{"aid": 1, "services": [{"characteristics": characteristics}]}]
+                ),
+                get_characteristics=AsyncMock(return_value={(1, 2): {"value": 40}, (1, 3): {"value": 20}}),
+                add_pairing=add_pairing,
+            )
+            pairing.list_pairings = MethodType(IpPairing.list_pairings, pairing)
+            return pairing
+
+        flow = HomePodSensorLinkFlow()
+        flow.hass, flow.context, flow.flow_id, flow.handler = self.hass, {"source": "user"}, "flow", DOMAIN
+        identifier = self.target["accessory_id"]
+        with patch("custom_components.homepod_sensor_link.backend.IpPairing", side_effect=make_pairing):
+            async with self.flow_environment(HomeKitBackend(None, None)):
+                await flow.async_step_user()
+                await flow.async_step_devices({"devices": [identifier]})
+                await flow.async_step_policy({"recovery_devices": [identifier]})
+                result = await self.finish_flow(
+                    flow, await flow.async_step_credential_export({"credential_export": json.dumps(export)})
+                )
+
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        (key,) = result["data"]["device_keys"]
+        record = self.vault.record(key)
+        self.assertEqual(record["phase"], "prepared")
+        self.assertEqual(record["target"]["source"], self.source)
+        self.assertEqual(attempts, [regular["iOSPairingId"], self.source["iOSPairingId"], self.source["iOSPairingId"]])
+        add_pairing.assert_not_called()
 
     async def test_partial_matching_failure_keeps_ready_device_and_pending_result(self):
         flow = HomePodSensorLinkFlow()

@@ -11,6 +11,7 @@ import asyncio
 from copy import deepcopy
 import uuid
 
+from aiohomekit.exceptions import UnpairedError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused
@@ -132,6 +133,10 @@ async def prepare(
                 trial = {**target, "source": candidate}
                 try:
                     await backend.inspect_recovery(trial)
+                except (SafetyFailure, UnpairedError):
+                    # aiohomekit uses UnpairedError for a List Pairings permission denial.
+                    continue
+                try:
                     await backend.read_ha(trial, source=True)
                 except SafetyFailure:
                     continue
