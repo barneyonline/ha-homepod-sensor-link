@@ -461,7 +461,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             backend.restore_missing.assert_not_called()
             self.assertIsNone(flow._imported)
 
-    async def test_export_tries_next_controller_after_list_pairings_permission_rejection(self):
+    async def _import_with_list_pairings_denial(self, *, cleanup_error=None):
         regular = fixture(1)[0]["source"]
         export = {**self.export, "controllers": [regular, self.source]}
         denied = [(TLV.kTLVType_State, TLV.M2), (TLV.kTLVType_Error, TLV.kTLVError_Authentication)]
@@ -481,12 +481,14 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         def make_pairing(_controller, data):
             identifier = data["iOSPairingId"]
             attempts.append(identifier)
+            is_regular = identifier == regular["iOSPairingId"]
             pairing = SimpleNamespace(
                 _ensure_connected=AsyncMock(),
-                shutdown=AsyncMock(),
+                shutdown=AsyncMock(side_effect=cleanup_error if is_regular else None),
                 connection=SimpleNamespace(
                     last_connector_error=None,
-                    post_tlv=AsyncMock(return_value=denied if identifier == regular["iOSPairingId"] else allowed),
+                    post_tlv=AsyncMock(return_value=denied if is_regular else allowed),
+                    transport=None,
                 ),
                 list_accessories_and_characteristics=AsyncMock(
                     return_value=[{"aid": 1, "services": [{"characteristics": characteristics}]}]
@@ -508,14 +510,23 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.finish_flow(
                     flow, await flow.async_step_credential_export({"credential_export": json.dumps(export)})
                 )
+        add_pairing.assert_not_called()
+        return result, attempts, regular["iOSPairingId"]
 
+    async def test_export_tries_next_controller_after_list_pairings_permission_rejection(self):
+        result, attempts, regular = await self._import_with_list_pairings_denial()
         self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
         (key,) = result["data"]["device_keys"]
         record = self.vault.record(key)
         self.assertEqual(record["phase"], "prepared")
         self.assertEqual(record["target"]["source"], self.source)
-        self.assertEqual(attempts, [regular["iOSPairingId"], self.source["iOSPairingId"], self.source["iOSPairingId"]])
-        add_pairing.assert_not_called()
+        self.assertEqual(attempts, [regular, self.source["iOSPairingId"], self.source["iOSPairingId"]])
+
+    async def test_export_stops_after_list_pairings_permission_rejection_with_failed_cleanup(self):
+        result, attempts, regular = await self._import_with_list_pairings_denial(cleanup_error=OSError())
+        self.assertEqual(result.get("reason"), "verification_failed")
+        self.assertEqual(attempts, [regular])
+        self.assertEqual(self.vault.records(), {})
 
     async def test_partial_matching_failure_keeps_ready_device_and_pending_result(self):
         flow = HomePodSensorLinkFlow()

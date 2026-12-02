@@ -23,6 +23,7 @@ from aiohomekit.exceptions import (
     AuthenticationError,
     IncorrectPairingIdError,
     InvalidSignatureError,
+    UnpairedError,
 )
 from aiohomekit.zeroconf import HAP_TYPE_TCP, HomeKitService
 from zeroconf.asyncio import AsyncServiceInfo
@@ -204,7 +205,8 @@ class HomeKitBackend:
                 if transport is not None:
                     with suppress(Exception):
                         transport.close()
-                if primary_error is not None:
+                # A List Pairings denial permits trying another controller only after clean shutdown.
+                if primary_error is not None and not isinstance(primary_error, UnpairedError):
                     raise primary_error from None
                 # Cleanup alone is not evidence permitting a pairing write.
                 raise OSError("session_cleanup_failed") from None

@@ -132,11 +132,11 @@ async def prepare(
                     continue
                 trial = {**target, "source": candidate}
                 try:
-                    await backend.inspect_recovery(trial)
-                except (SafetyFailure, UnpairedError):
-                    # aiohomekit uses UnpairedError for a List Pairings permission denial.
-                    continue
-                try:
+                    try:
+                        await backend.inspect_recovery(trial)
+                    except UnpairedError:
+                        # aiohomekit uses UnpairedError for a List Pairings permission denial.
+                        continue
                     await backend.read_ha(trial, source=True)
                 except SafetyFailure:
                     continue
