@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- Try the next controller in an import when a HomePod denies the current controller permission to list pairings. (#42)
+- None
 
 ### 🔧 Improvements
 
@@ -23,6 +23,28 @@ All notable changes to this project will be documented in this file.
 ### 🔄 Other changes
 
 - None
+
+## v1.4.2 - 2026-12-02
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Try the next controller in an import when a HomePod denies the current controller permission to list pairings. (#42)
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- Set the integration manifest and project version to `1.4.2`.
 
 ## v1.4.1 - 2026-11-29
 
