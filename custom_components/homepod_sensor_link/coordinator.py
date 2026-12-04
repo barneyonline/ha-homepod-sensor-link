@@ -61,7 +61,7 @@ class _StartupSample:
 class PendingInspection(Enum):
     INTERRUPTED = "interrupted"
     UNVERIFIED = "unverified"
-    REPORTS_VERIFIED = "reports_verified"
+    READING_PUBLISHED = "reading_published"
 
 
 def conflicting_recovery(hass: HomeAssistant) -> bool:
@@ -469,6 +469,7 @@ class Runtime:
 
         active = [target for target in self.engine.targets if self.records[target["entry_id"]]["phase"] == "active"]
         interrupted: set[str] = set()
+        published: dict[str, float] = {}
         verified_reports: dict[str, float] = {}
 
         async def inspect(key: str) -> None:
@@ -476,16 +477,29 @@ class Runtime:
             result = await self.inspect_pending(key)
             if result is PendingInspection.INTERRUPTED:
                 interrupted.add(key)
-            elif result is PendingInspection.REPORTS_VERIFIED:
+            elif result is PendingInspection.READING_PUBLISHED:
+                published[key] = started
+
+        async def activate(key: str, started: float) -> None:
+            if await self.finish_publication(key):
                 verified_reports[key] = started
 
         try:
             async with asyncio.TaskGroup() as group:
                 for target in active:
                     group.create_task(check(partial(self.engine.check_target, target)))
-                for key, record in self.records.items():
-                    if record["phase"] not in ("active", "transition_required") and record["target"].get("owned"):
+                await asyncio.gather(
+                    *(
                         group.create_task(check(partial(inspect, key)))
+                        for key, record in self.records.items()
+                        if record["phase"] not in ("active", "transition_required") and record["target"].get("owned")
+                    )
+                )
+                # Each reading has already reached its entities. Queue activation
+                # together after the pending inspections, independently of active peers.
+                await asyncio.gather(
+                    *(group.create_task(check(partial(activate, key, started))) for key, started in published.items())
+                )
         finally:
             self.sync_targets()
         if errors:
@@ -514,13 +528,11 @@ class Runtime:
         finally:
             self.pending_tasks.pop(key, None)
         self.records[key] = record
-        verified = False
         if values:
             self.publish(record["target"], values)
-            verified = await self.finish_publication(key)
         self.engine.states[key].last_completed = dt_util.utcnow().timestamp()
         self.watchdog.completed(key)
-        return PendingInspection.REPORTS_VERIFIED if verified else PendingInspection.UNVERIFIED
+        return PendingInspection.READING_PUBLISHED if values else PendingInspection.UNVERIFIED
 
     async def save_state(self, current: Snapshot) -> None:
         self.saved.update(current)

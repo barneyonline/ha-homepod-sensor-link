@@ -90,6 +90,31 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         matches = {identifier for identifier, _ in imported_pins.items() & managed_pins.items()}
         return bool(identifiers) and all(identifier.lower() in matches for identifier in identifiers)
 
+    def _repeat_export_result(self) -> ConfigFlowResult | None:
+        if self._imported is None or not self._export_import or self._selected_keys:
+            return None
+        try:
+            entry = self._current()
+        except UnknownEntry:
+            self._imported = None
+            self._discovery_hosts = []
+            return self.async_abort(reason="verification_failed")
+        if entry is None:
+            return None
+        pins = self._imported["accessories"]
+        records = self._vault.records()
+        managed = self._managed_pins(records, frozenset(entry.data["device_keys"]))
+        if self._only_managed_devices([*self._selected, *pins], pins, managed):
+            return self._finish_repeated_export(entry, records)
+        return None
+
+    def _finish_repeated_export(self, entry: ConfigEntry | None, records: dict[str, Record]) -> ConfigFlowResult:
+        self._imported = None
+        self._discovery_hosts = []
+        return self.async_abort(
+            reason="import_already_managed" if self._valid_import_inventory(entry, records) else "verification_failed"
+        )
+
     async def async_step_reauth(self, entry_data: Data) -> ConfigFlowResult:
         return self.async_show_form(step_id="reauth_confirm", data_schema=vol.Schema({}))
 
@@ -200,6 +225,10 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return current
         if not await async_finish_removed_entry_cleanup(self.hass):
             return self.async_abort(reason="previous_cleanup_failed")
+        if current := self._updated_step(step, refresh=user_input is None):
+            return current
+        if repeated := self._repeat_export_result():
+            return repeated
         errors = {}
         try:
             discovered = (
@@ -247,13 +276,12 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not self._discovered:
             matched_existing = False
             if pins is not None and pins.items() & managed.items():
+                if self._only_managed_devices([*self._selected, *pins], pins, managed):
+                    return self._finish_repeated_export(current_entry, records)
                 if not self._valid_import_inventory(current_entry, records):
                     self._imported = None
                     self._discovery_hosts = []
                     return self.async_abort(reason="verification_failed")
-                if self._only_managed_devices([*self._selected, *pins], pins, managed):
-                    self._imported = None
-                    return self.async_abort(reason="import_already_managed")
                 matched_existing = True
             if errors:
                 return await self.async_step_discovery_failed(matched_existing=matched_existing)

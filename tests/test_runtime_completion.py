@@ -217,14 +217,14 @@ class RuntimeCompletionTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(runtime, "_verify_publication", Mock()),
                 patch.object(self.vault, "checkpoint", side_effect=commit_record),
-                self.assertRaises(OSError),
+                self.assertRaises(UpdateFailed),
             ):
-                await runtime.inspect_pending(self.key)
+                await runtime.update()
             self.assertEqual(runtime.records[self.key]["phase"], "verified")
             self.assertIn("source", runtime.records[self.key]["target"])
             self.assertEqual(runtime.records[self.key], self.vault.record(self.key))
             with patch.object(runtime, "_verify_publication", Mock()):
-                self.assertIs(await runtime.inspect_pending(self.key), coordinator.PendingInspection.REPORTS_VERIFIED)
+                await runtime.update()
             self.assertEqual(self.backend.read_ha.await_count, 2)
             self.assertEqual(self.vault.record(self.key)["phase"], "active")
             self.assertNotIn("source", self.vault.record(self.key)["target"])
