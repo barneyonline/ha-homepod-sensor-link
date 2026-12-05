@@ -26,12 +26,11 @@
 
 ## Key features
 
-- **Climate sensors:** temperature and humidity from one or more selected HomePods.
-- **Friendly device names:** use uniquely matched AirPlay names during discovery and integration reloads. Manual names stay in place; unavailable or ambiguous matches keep the current name.
-- **Guided setup:** discover HomePods and import authorised controller credentials to create dedicated sensor connections.
-- **Connection monitoring:** fresh authenticated checks, sensor freshness, diagnostics and administrator-access audits.
-- **Optional recovery:** on by default for newly added HomePods; initially off for devices transitioned from native HomeKit adoption. Recovery uses pinned identities, pairing-preservation checks and persisted repair limits.
-- **Device management and privacy:** resume partial setup, retry or cancel work, and automatically remove owned credentials and recovery history when a device is removed.
+- **Local climate sensors.** Read temperature and humidity from selected HomePods in Home Assistant.
+- **AirPlay names.** Use names that uniquely match a HomePod and preserve names you set manually.
+- **Guided setup.** Discover HomePods and import authorised controller credentials for dedicated sensor connections.
+- **Connection monitoring.** Check authentication, sensor freshness and administrator access, with diagnostics for troubleshooting.
+- **Optional pairing recovery.** Uses verified administrator credentials to restore the HomePod’s sensor pairing after repeated authentication failures.
 
 ## At a glance
 
@@ -57,48 +56,24 @@ Temperature, humidity and sensor connection health, alongside options to add, im
 <!-- ha-marketplace:exclude-start -->
 [![Open HomePod Sensor Link in Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=barneyonline&repository=ha-homepod-sensor-link&category=integration)
 
-1. Follow the [credential extraction guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Credential-Extraction) to prepare your controller credentials. The guide covers the [macOS wizard](scripts/macos_homekit_wizard.sh), automatic JSON export and security restoration.
-2. Open **Settings → Marketplace** and search the catalog for **HomePod Sensor Link**, or use the button above.
-3. Select **Install**, review the offered version and confirm. Restart Home Assistant if prompted.
-4. Continue setup or open **Settings → Devices & services → Add integration → HomePod Sensor Link**. Paste your CSV/JSON export or enter controller credentials, then select devices and a recovery policy.
-
-See the [setup guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started#installation) for detailed installation steps.
+1. Prepare your controller credentials using the [credential extraction guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Credential-Extraction).
+2. Install **HomePod Sensor Link** from **Settings → Marketplace**. Restart Home Assistant if prompted.
+3. Continue setup or open **Settings → Devices & services → Add integration → HomePod Sensor Link**. Import your CSV or JSON export, or enter the credentials manually.
 <!-- ha-marketplace:exclude-end -->
 
 Requires **Home Assistant 2026.11.0+** (Python **3.14+**).
 
-See the [Wiki](https://github.com/barneyonline/ha-homepod-sensor-link/wiki) for [setup](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started), [using the integration](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Using-the-Integration), [automation examples](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Automation-Examples) and [troubleshooting](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Troubleshooting-and-Support).
+See the [setup guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started), [integration guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Using-the-Integration), [automation examples](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Automation-Examples) and [troubleshooting guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Troubleshooting-and-Support).
 
 Credential import requires a local HA administrator. Never share controller keys, exports or HA storage in issues. [Security guidance](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Security).
 
 <details>
-<summary>Setup, recovery and removal details</summary>
+<summary>Setup, recovery and removal</summary>
 
-- Credential import accepts selected HAP CSV rows, a single JSON credential record, `controllers`/`accessories` JSON bundles, and aiohomekit JSON dictionaries keyed by accessory ID. Dictionary records may include historical network fields. Literal address hints trigger directed DNS-SD discovery through temporary unicast reply sockets when multicast misses a HomePod; fresh advertisements supply current ports and imported keys supply identity pins. Use Reconfigure → Import pairing export to find missing devices, then review the newly discovered devices before setup.
-- Setup actively browses for sensor services for five seconds, then resolves their current endpoints. A HomePod that does not advertise its sensor service may remain absent even when its AirPlay player is visible.
-- If no HomePods are available to add, setup explains local discovery requirements and offers **Search again** or **Import pairing export**. Search again keeps your current import; Import pairing export lets you replace it with corrected address hints. HomePods already managed by this integration are hidden. A failed search is reported separately so you can check connectivity and retry.
-
-- Sensor connections use integration-owned regular User controllers; native HomeKit entries, pairings, sensor entities and history remain unchanged.
-- Recovery is optional per device and requires verified administrator credentials. Network/discovery failures never authorise pairing changes.
-- Use **Reconfigure → Manage existing devices** to choose a HomePod, open its action menu and review an action before submitting it. The menu offers enable or disable recovery according to that HomePod’s current setting. Removal requires an explicit confirmation.
-- Removing a device deletes its owned credentials and recovery history. It does not revoke on-device pairings or delete native HomeKit entries/history.
-- No legacy `homepod_recovery` transition or storage migration is provided.
-
-Read the [setup guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started) and [known limitations](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Known-Limitations) for the full lifecycle and human prerequisites.
-
-</details>
-
-<details>
-<summary>Development and validation</summary>
-
-```sh
-sh scripts/validate.sh
-python3 scripts/package.py --output /tmp/homepod-sensor-link-local.zip
-```
-
-Automated tests run on HA **2026.11.0** with aiohomekit **4.0.1**. Validation requires **100% Python statements/branches per integration module**, **100% JavaScript lines/branches/functions**, strict typing, hassfest, Ruff and repository/wiki checks. Codecov reports the Python integration coverage; JavaScript is gated separately.
-
-See [contributing](https://github.com/barneyonline/ha-homepod-sensor-link/blob/main/CONTRIBUTING.md), [development](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Development-Environment), [validation evidence](https://github.com/barneyonline/ha-homepod-sensor-link/actions/workflows/validate.yml) and the [Platinum engineering target](https://github.com/barneyonline/ha-homepod-sensor-link/blob/main/CONTRIBUTING.md#quality-checks). A target is not an awarded Home Assistant quality tier.
+- **Find a missing HomePod.** Choose **Search again** to retry with your current credentials, or **Import pairing export** to try an updated CSV or JSON export. A HomePod can appear in AirPlay before its sensor service is discoverable.
+- **Connect sensors.** HomePod Sensor Link creates a dedicated HomeKit User pairing for sensor access, separate from any native HomeKit connection.
+- **Manage recovery.** Open **Reconfigure → Manage existing devices** to enable or disable recovery for each HomePod. Recovery requires verified administrator credentials and repeated authentication failures.
+- **Remove a HomePod.** Use the same menu and confirm removal. This clears the integration’s saved credentials and recovery history. Revoking a pairing on the HomePod is a separate action.
 
 </details>
 
@@ -111,5 +86,3 @@ See [contributing](https://github.com/barneyonline/ha-homepod-sensor-link/blob/m
 [![Stars](https://img.shields.io/github/stars/barneyonline/ha-homepod-sensor-link)](https://github.com/barneyonline/ha-homepod-sensor-link/stargazers)
 [![License](https://img.shields.io/github/license/barneyonline/ha-homepod-sensor-link)](LICENSE)
 [![Open Issues](https://img.shields.io/github/issues/barneyonline/ha-homepod-sensor-link)](https://github.com/barneyonline/ha-homepod-sensor-link/issues)
-
-GPL-3.0 licensed. See [LICENSE](LICENSE).
