@@ -1,6 +1,7 @@
 """Operation-count benchmarks with real HA reports and device churn."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
 import unittest
@@ -28,14 +29,39 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         try:
             for count in (1, 16, 64):
                 with self.subTest(devices=count):
-                    await self.check_activation_counts(config, runtime, count)
+                    async with self.activation_inventory(config, runtime, count) as records:
+                        snapshots = [dict.fromkeys(records, phase) for phase in ("verified", "active", "active")]
+                        await self.check_activation_counts(runtime, records, snapshots, reads=count)
         finally:
             await runtime.stop()
 
     async def test_activation_after_publication_retry_still_batches_ready_devices(self):
         config, runtime = await self.make_runtime(recovery=False)
         try:
-            await self.check_activation_counts(config, runtime, 16, retry_publication=True)
+            verify = runtime._verify_publication
+            checked = set()
+
+            def verify_on_retry(target):
+                key = target["entry_id"]
+                if key not in checked:
+                    checked.add(key)
+                    raise OSError("sensor_entities_not_ready")
+                verify(target)
+
+            async with self.activation_inventory(config, runtime, 16) as records:
+                snapshots = [dict.fromkeys(records, phase) for phase in ("verified", "verified", "active")]
+                with patch.object(runtime, "_verify_publication", side_effect=verify_on_retry):
+                    await self.check_activation_counts(runtime, records, snapshots, reads=32)
+        finally:
+            await runtime.stop()
+
+    async def test_staggered_reads_publish_before_pending_peers_and_batch_activation(self):
+        config, runtime = await self.make_runtime(recovery=False)
+        try:
+            for count in (1, 16, 64):
+                with self.subTest(devices=count):
+                    async with self.activation_inventory(config, runtime, count) as records:
+                        await self.check_staggered_activation(runtime, records)
         finally:
             await runtime.stop()
 
@@ -78,7 +104,8 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         durable = (await Vault(self.hass).load()).records()
         self.assertEqual({key: record["phase"] for key, record in durable.items()}, dict.fromkeys(records, "verified"))
 
-    async def check_activation_counts(self, config, runtime, count, *, retry_publication=False):
+    @asynccontextmanager
+    async def activation_inventory(self, config, runtime, count):
         records = {}
         for index in range(count):
             target = make_owned(f"disposable-{index}", self.target["accessory_key"], {})
@@ -105,22 +132,49 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.backend.read_ha.reset_mock(side_effect=True, return_value=True)
         self.backend.read_ha.return_value = {"temperature": 21, "humidity": 45}
+        try:
+            yield records
+        finally:
+            await platform.async_reset()
+
+    async def check_staggered_activation(self, runtime, records):
+        inspect = runtime.inspect_pending
+        positions = {key: index for index, key in enumerate(records)}
+        ready = [asyncio.Event() for key in records]
+        ready[0].set()
+
+        async def read_in_order(target):
+            await ready[positions[target["entry_id"]]].wait()
+            return {"temperature": 21, "humidity": 45}
+
+        async def release_next_reader(key, **kwargs):
+            result = await inspect(key, **kwargs)
+            record = runtime.records[key]
+            self.assertEqual(record["phase"], "verified")
+            await runtime.verify_publication(record["target"])
+            next_index = positions[key] + 1
+            if next_index < len(records):
+                ready[next_index].set()
+            return result
+
+        snapshots = [
+            {key: "verified" if index <= ready_index else "prepared" for key, index in positions.items()}
+            for ready_index in range(len(records))
+        ]
+        snapshots.extend([dict.fromkeys(records, "active")] * 2)
+        self.backend.read_ha.side_effect = read_in_order
+        with patch.object(runtime, "inspect_pending", side_effect=release_next_reader):
+            await self.check_activation_counts(runtime, records, snapshots, reads=len(records))
+
+    async def check_activation_counts(self, runtime, records, expected_snapshots, *, reads):
+        count = len(records)
         record_copies: list[int] = []
         snapshots = []
         write = vault_module._write
-        verify = runtime._verify_publication
-        checked = set()
 
         def record_checkpoint(config_dir, data):
             write(config_dir, data)
             snapshots.append({key: record["phase"] for key, record in data["records"].items()})
-
-        def verify_checkpoint(target):
-            key = target["entry_id"]
-            if retry_publication and key not in checked:
-                checked.add(key)
-                raise OSError("sensor_entities_not_ready")
-            verify(target)
 
         def count_record_copy(value):
             if isinstance(value, dict):
@@ -135,43 +189,38 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                     )
             return deepcopy(value)
 
-        try:
-            with (
-                patch.object(vault_module, "deepcopy", side_effect=count_record_copy),
-                patch.object(vault_module, "_write", side_effect=record_checkpoint) as committed,
-                patch.object(vault_module.os, "fsync", wraps=vault_module.os.fsync) as fsync,
-                patch.object(runtime, "_verify_publication", side_effect=verify_checkpoint),
-            ):
-                snapshot = await runtime.update()
-                self.assertEqual(self.backend.read_ha.await_count, count * (2 if retry_publication else 1))
-                self.assertEqual(record_copies, [1] * (3 * count))
-                self.assertEqual(committed.call_count, 3)
-                self.assertEqual(fsync.call_count, 6)
-                phases = ("verified", "verified", "active") if retry_publication else ("verified", "active", "active")
-                self.assertEqual(snapshots, [dict.fromkeys(records, phase) for phase in phases])
-            restored = await Vault(self.hass).load()
-            self.assertEqual(set(snapshot), set(records))
-            for key, record in restored.records().items():
-                self.assertEqual(record["phase"], "active")
-                self.assertTrue(record["commissioned"])
-                state = snapshot[key]
-                self.assertEqual(state, restored.data["states"][key])
-                self.assertEqual(state["status"], "healthy")
-                self.assertEqual((state["auth_since"], state["auth_failures"]), (None, 0))
-                self.assertEqual((state["last_error_type"], state["last_error_location"]), (None, None))
-                self.assertEqual((state["attempts"], state["publication_attempts"]), ([], []))
-                self.assertLessEqual(state["last_checked"], state["last_verified"])
-                self.assertLessEqual(state["last_verified"], state["last_completed"])
-                await runtime.verify_publication(record["target"])
-            self.assertEqual(runtime.pending_tasks, {})
-            self.backend.restore_missing.assert_not_awaited()
-            self.backend.read_ha.reset_mock()
-            self.backend.read_ha.return_value = {"temperature": 22, "humidity": 46}
-            await runtime.update()
-            self.assertEqual(self.backend.read_ha.await_count, count)
-            self.assertTrue(all(runtime.readings[key][1]["temperature"] == 22 for key in records))
-        finally:
-            await platform.async_reset()
+        with (
+            patch.object(vault_module, "deepcopy", side_effect=count_record_copy),
+            patch.object(vault_module, "_write", side_effect=record_checkpoint) as committed,
+            patch.object(vault_module.os, "fsync", wraps=vault_module.os.fsync) as fsync,
+        ):
+            snapshot = await asyncio.wait_for(runtime.update(), 10)
+            self.assertEqual(self.backend.read_ha.await_count, reads)
+            self.assertEqual(record_copies, [1] * (3 * count))
+            self.assertEqual(committed.call_count, len(expected_snapshots))
+            self.assertEqual(fsync.call_count, 2 * len(expected_snapshots))
+            self.assertEqual(snapshots, expected_snapshots)
+        restored = await Vault(self.hass).load()
+        self.assertEqual(set(snapshot), set(records))
+        for key, record in restored.records().items():
+            self.assertEqual(record["phase"], "active")
+            self.assertTrue(record["commissioned"])
+            state = snapshot[key]
+            self.assertEqual(state, restored.data["states"][key])
+            self.assertEqual(state["status"], "healthy")
+            self.assertEqual((state["auth_since"], state["auth_failures"]), (None, 0))
+            self.assertEqual((state["last_error_type"], state["last_error_location"]), (None, None))
+            self.assertEqual((state["attempts"], state["publication_attempts"]), ([], []))
+            self.assertLessEqual(state["last_checked"], state["last_verified"])
+            self.assertLessEqual(state["last_verified"], state["last_completed"])
+            await runtime.verify_publication(record["target"])
+        self.assertEqual(runtime.pending_tasks, {})
+        self.backend.restore_missing.assert_not_awaited()
+        self.backend.read_ha.reset_mock(side_effect=True)
+        self.backend.read_ha.return_value = {"temperature": 22, "humidity": 46}
+        await runtime.update()
+        self.assertEqual(self.backend.read_ha.await_count, count)
+        self.assertTrue(all(runtime.readings[key][1]["temperature"] == 22 for key in records))
 
     async def test_activation_reports_must_still_be_fresh_when_peer_check_finishes(self):
         for changed in ("removed", "expired", "authentication_due"):
@@ -260,6 +309,112 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await platform.async_reset()
             await runtime.stop()
+
+    @asynccontextmanager
+    async def stalled_pending_publication(self, *, after_inspection=None):
+        config, runtime = await self.make_runtime(recovery=False)
+        peer = make_owned("disposable-pending-peer", self.target["accessory_key"], {})
+        peer["recovery"] = False
+        peer_key = peer["entry_id"]
+        peer_record = {"target": peer, "phase": "prepared"}
+        await self.vault.put(peer_key, peer_record)
+        runtime.records[peer_key] = peer_record
+        runtime.sync_targets()
+        platform = fixtures.sensor_platform(self.hass, config)
+        humidity = sensor.Measurement(runtime, self.target, "humidity")
+        await platform.async_add_entities(
+            [
+                sensor.Measurement(runtime, self.target, "temperature"),
+                humidity,
+                sensor.Measurement(runtime, peer, "temperature"),
+                sensor.Measurement(runtime, peer, "humidity"),
+            ]
+        )
+        published, release = asyncio.Event(), asyncio.Event()
+        publish = runtime.publish
+        inspect = runtime.provisioner.inspect
+
+        def observe_report(target, values):
+            publish(target, values)
+            if target["entry_id"] == self.key:
+                published.set()
+
+        async def read(target):
+            if target["entry_id"] == peer_key:
+                await release.wait()
+            return {"temperature": 21, "humidity": 45}
+
+        async def inspect_then_signal(key):
+            result = await inspect(key)
+            if key == self.key and after_inspection is not None:
+                after_inspection(runtime)
+            return result
+
+        self.backend.read_ha.side_effect = read
+        with (
+            patch.object(runtime, "publish", side_effect=observe_report),
+            patch.object(runtime.provisioner, "inspect", side_effect=inspect_then_signal),
+        ):
+            poll = asyncio.create_task(runtime.update())
+            try:
+                await asyncio.wait_for(published.wait(), 2)
+                await runtime.verify_publication(self.target)
+                self.assertEqual(self.vault.record(self.key)["phase"], "verified")
+
+                async def finish_peer():
+                    release.set()
+                    await asyncio.wait_for(poll, 2)
+                    self.assertEqual(self.vault.record(peer_key)["phase"], "active")
+
+                yield runtime, humidity, finish_peer
+            finally:
+                release.set()
+                await asyncio.gather(poll, return_exceptions=True)
+                await platform.async_reset()
+                await runtime.stop()
+
+    async def test_batched_activation_rechecks_reports_after_a_stalled_pending_peer(self):
+        async with self.stalled_pending_publication() as (_, humidity, finish_peer):
+            await humidity.async_remove()
+            await finish_peer()
+            record = self.vault.record(self.key)
+            self.assertEqual(record["phase"], "verified")
+            self.assertIn("source", record["target"])
+
+    async def test_cancel_after_pending_read_prevents_deferred_activation_and_retry(self):
+        async with self.stalled_pending_publication() as (runtime, _, finish_peer):
+            cancel = asyncio.create_task(runtime.cancel_device(self.key))
+            await self.check_cancelled_publication(runtime, cancel, finish_peer)
+
+    async def test_cancel_at_inspection_handoff_prevents_deferred_activation(self):
+        cancellations = []
+
+        def cancel_on_return(runtime):
+            cancellations.append(asyncio.create_task(runtime.cancel_device(self.key)))
+
+        async with self.stalled_pending_publication(after_inspection=cancel_on_return) as (runtime, _, finish_peer):
+            (cancel,) = cancellations
+            await self.check_cancelled_publication(runtime, cancel, finish_peer)
+
+    async def check_cancelled_publication(self, runtime, cancel, finish_peer):
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(cancel.done())
+            await finish_peer()
+            await asyncio.wait_for(cancel, 2)
+        finally:
+            if not cancel.done():
+                cancel.cancel()
+                await asyncio.gather(cancel, return_exceptions=True)
+        record = (await Vault(self.hass).load()).record(self.key)
+        self.assertEqual(record["phase"], "verified")
+        self.assertTrue(record["cancelled"])
+        self.assertIn("source", record["target"])
+        reads = [call.args[0]["entry_id"] for call in self.backend.read_ha.await_args_list]
+        self.assertEqual(reads.count(self.key), 1)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(runtime.pending_tasks, {})
+        self.backend.restore_missing.assert_not_awaited()
 
     async def test_actual_entity_reports_scale_linearly_and_stay_fresh(self):
         for count in (1, 16, 64):

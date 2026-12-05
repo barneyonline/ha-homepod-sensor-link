@@ -6,7 +6,6 @@ from typing import Any, cast
 from .repairs import create_issue
 from .models import Data, Target, Record, Snapshot, Readings, Backend, ProvisioningBackend
 from collections.abc import Callable, Awaitable
-from enum import Enum
 from functools import partial
 from time import monotonic
 from homeassistant.core import HomeAssistant
@@ -56,12 +55,6 @@ class _StartupSample:
     target: Target
     reported_at: datetime
     captured_at: float
-
-
-class PendingInspection(Enum):
-    INTERRUPTED = "interrupted"
-    UNVERIFIED = "unverified"
-    REPORTS_VERIFIED = "reports_verified"
 
 
 def conflicting_recovery(hass: HomeAssistant) -> bool:
@@ -128,7 +121,7 @@ class Runtime:
         self.readings: dict[str, tuple[datetime, Readings]] = {}
         self.entities: dict[str, dict[str, str]] = {}
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
-        self.pending_tasks: dict[str, asyncio.Task[tuple[Record, Readings | None]]] = {}
+        self.pending_tasks: dict[str, asyncio.Task[None]] = {}
         self.name_refresh_task: asyncio.Task[None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
         self._use_startup_samples = False
@@ -469,31 +462,47 @@ class Runtime:
 
         active = [target for target in self.engine.targets if self.records[target["entry_id"]]["phase"] == "active"]
         interrupted: set[str] = set()
+        inspections_complete = asyncio.Event()
+        activations: dict[str, asyncio.Task[None]] = {}
         verified_reports: dict[str, float] = {}
+
+        async def activate(key: str, started: float) -> None:
+            await inspections_complete.wait()
+            if await self.finish_publication(key):
+                verified_reports[key] = started
+
+        def queue_activation(key: str, started: float) -> None:
+            # Hand off cancellation before the inspection task returns.
+            task = group.create_task(check(partial(activate, key, started)))
+            activations[key] = self.pending_tasks[key] = task
 
         async def inspect(key: str) -> None:
             started = monotonic()
-            result = await self.inspect_pending(key)
-            if result is PendingInspection.INTERRUPTED:
+            if not await self.inspect_pending(key, on_report=partial(queue_activation, key, started)):
                 interrupted.add(key)
-            elif result is PendingInspection.REPORTS_VERIFIED:
-                verified_reports[key] = started
 
         try:
             async with asyncio.TaskGroup() as group:
                 for target in active:
                     group.create_task(check(partial(self.engine.check_target, target)))
-                for key, record in self.records.items():
-                    if record["phase"] not in ("active", "transition_required") and record["target"].get("owned"):
-                        group.create_task(check(partial(inspect, key)))
+                async with asyncio.TaskGroup() as inspections:
+                    for key, record in self.records.items():
+                        if record["phase"] not in ("active", "transition_required") and record["target"].get("owned"):
+                            inspections.create_task(check(partial(inspect, key)))
+                # Release the queued activation batch after the pending reads
+                # have reported, independently of active peers.
+                inspections_complete.set()
         finally:
+            for key in activations:
+                self.pending_tasks.pop(key, None)
             self.sync_targets()
         if errors:
             await self.save_state(self.engine.snapshot())
             raise ExceptionGroup("HomePod checks failed", errors)
         # A device that was pending at the start of the poll can only enter
         # the engine after provisioning finishes and synchronises its target.
-        checked = interrupted | {target["entry_id"] for target in active}
+        checked = interrupted | {key for key, task in activations.items() if task.cancelled()}
+        checked.update(target["entry_id"] for target in active)
         now = monotonic()
         # Count the whole inspection, including any wait for its vault commits.
         recent_reports = {key for key, started in verified_reports.items() if now - started < INTERVAL}
@@ -502,25 +511,31 @@ class Runtime:
             verified_reports=recent_reports,
         )
 
-    async def inspect_pending(self, key: str) -> PendingInspection:
-        task = asyncio.create_task(self.provisioner.inspect(key))
+    async def inspect_pending(self, key: str, *, on_report: Callable[[], None] | None = None) -> bool:
+        """Inspect and report a device, returning false if it was interrupted."""
+
+        async def inspect_and_report() -> None:
+            record, values = await self.provisioner.inspect(key)
+            self.records[key] = record
+            if values:
+                self.publish(record["target"], values)
+            self.engine.states[key].last_completed = dt_util.utcnow().timestamp()
+            self.watchdog.completed(key)
+            if values and on_report is not None:
+                on_report()
+
+        task = asyncio.create_task(inspect_and_report())
         self.pending_tasks[key] = task
         try:
-            record, values = await task
+            await task
         except asyncio.CancelledError:
             if cast(asyncio.Task[None], asyncio.current_task()).cancelling():
                 raise
-            return PendingInspection.INTERRUPTED
+            return False
         finally:
-            self.pending_tasks.pop(key, None)
-        self.records[key] = record
-        verified = False
-        if values:
-            self.publish(record["target"], values)
-            verified = await self.finish_publication(key)
-        self.engine.states[key].last_completed = dt_util.utcnow().timestamp()
-        self.watchdog.completed(key)
-        return PendingInspection.REPORTS_VERIFIED if verified else PendingInspection.UNVERIFIED
+            if self.pending_tasks.get(key) is task:
+                self.pending_tasks.pop(key, None)
+        return True
 
     async def save_state(self, current: Snapshot) -> None:
         self.saved.update(current)

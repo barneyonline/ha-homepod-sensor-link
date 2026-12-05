@@ -597,6 +597,14 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
     finish_flow = fixtures.OnboardingTests.finish_flow
     flow = flow_fixtures.FlowLifecycleTests.flow
 
+    def loaded_runtime(self, entry, records):
+        async def accept_inventory(build):
+            saved = self.vault.records()
+            self.hass.config_entries.async_update_entry(entry, data=build(saved))
+            return saved
+
+        return SimpleNamespace(stopped=False, records=records, accept_inventory=AsyncMock(side_effect=accept_inventory))
+
     async def test_large_paste_parses_off_loop_before_continuing_the_flow(self):
         loop = asyncio.get_running_loop()
         event_loop_thread = threading.get_ident()
@@ -812,6 +820,23 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     flow.cur_step = current
                 self.assertIs(await delayed, current)
+
+    async def test_device_search_checks_current_step_after_cleanup(self):
+        async with self.flow_environment():
+            flow = self.flow()
+            flow.cur_step = flow.async_show_form(step_id="devices")
+            current = flow.async_show_form(step_id="credential_export")
+
+            async def finish_cleanup(_hass):
+                flow.cur_step = current
+                return True
+
+            with (
+                patch.object(config_flow, "async_finish_removed_entry_cleanup", side_effect=finish_cleanup),
+                patch.object(config_flow, "discover_devices", AsyncMock()) as discover,
+            ):
+                self.assertIs(await flow.async_step_devices(), current)
+            discover.assert_not_awaited()
 
     async def test_credential_and_policy_requests_cannot_replace_inflight_preparation(self):
         async with self.flow_environment():
@@ -1253,15 +1278,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
 
                 entry = fixtures.entry(result["data"])
                 self.hass.config_entries._entries[entry.entry_id] = entry
-
-                async def accept_inventory(build):
-                    saved = self.vault.records()
-                    self.hass.config_entries.async_update_entry(entry, data=build(saved))
-                    return saved
-
-                entry.runtime_data = SimpleNamespace(
-                    stopped=False, accept_inventory=AsyncMock(side_effect=accept_inventory)
-                )
+                entry.runtime_data = self.loaded_runtime(entry, records)
                 backend.inspect_recovery.reset_mock(side_effect=True)
                 second = self.flow("reconfigure", entry)
                 await second.async_step_devices({"devices": [ready, deferred, missing]})
@@ -1306,19 +1323,26 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["reason"], "import_already_managed")
             self.assertIsNone(flow._imported)
 
-            unrelated = {"disposable-unrelated-homepod": {"name": "Unrelated HomePod"}}
-            with patch.object(config_flow, "discover_devices", AsyncMock(return_value=unrelated)):
-                flow = self.flow("reconfigure", entry)
-                await flow.async_step_credentials()
-                result = await flow.async_step_credential_export({"credential_export": content})
-                self.assertEqual(result["reason"], "import_already_managed")
-
-            with patch.object(config_flow, "discover_devices", AsyncMock(side_effect=OSError())):
-                flow = self.flow("reconfigure", entry)
-                await flow.async_step_credentials()
-                result = await flow.async_step_credential_export({"credential_export": content})
-                self.assertEqual(result["reason"], "import_already_managed")
-                self.assertIsNone(flow._imported)
+            directed = {
+                self.target["accessory_id"]: {
+                    **self.source,
+                    "AccessoryPairingID": self.target["accessory_id"],
+                    "AccessoryLTPK": self.target["accessory_key"],
+                    "AccessoryIP": "192.0.2.1",
+                }
+            }
+            for source, payload in (("irestore", content), ("address hint", json.dumps(directed))):
+                with (
+                    self.subTest(source=source),
+                    patch.object(config_flow, "discover_devices", AsyncMock()) as discover,
+                ):
+                    flow = self.flow("reconfigure", entry)
+                    await flow.async_step_credentials()
+                    result = await flow.async_step_credential_export({"credential_export": payload})
+                    self.assertEqual(result["reason"], "import_already_managed")
+                    self.assertIsNone(flow._imported)
+                    self.assertEqual(flow._discovery_hosts, [])
+                    discover.assert_not_awaited()
 
             different = deepcopy(self.accessory)
             different["accessory_key"] = bytes(32).hex()
@@ -1388,6 +1412,43 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         backend.inspect_recovery.assert_not_called()
         self.assertEqual(self.vault.records(), {})
 
+    async def test_export_for_removed_entry_skips_discovery(self):
+        removed = fixtures.entry({"device_keys": [self.key]})
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", removed)
+            with patch.object(config_flow, "discover_devices", AsyncMock()) as discover:
+                result = await flow.async_step_credential_export(
+                    {"credential_export": json.dumps(text_dump(self.source, self.accessory))}
+                )
+            self.assertEqual(result["reason"], "verification_failed")
+            self.assertIsNone(flow._imported)
+            self.assertEqual(flow._discovery_hosts, [])
+            discover.assert_not_awaited()
+            backend.inspect_recovery.assert_not_awaited()
+
+    async def test_export_rechecks_whether_device_became_managed_during_discovery(self):
+        entry = fixtures.entry({"device_keys": []})
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        record = {**self.record, "phase": "active", "commissioned": True}
+        record.pop("authorised_boot")
+
+        async def discover(_hass):
+            await self.vault.put(self.key, record)
+            self.hass.config_entries.async_update_entry(entry, data={"device_keys": [self.key]})
+            return {}
+
+        async with self.flow_environment() as backend:
+            flow = self.flow("reconfigure", entry)
+            with patch.object(config_flow, "discover_devices", side_effect=discover) as browse:
+                result = await flow.async_step_credential_export(
+                    {"credential_export": json.dumps(text_dump(self.source, self.accessory))}
+                )
+            self.assertEqual(result["reason"], "import_already_managed")
+            self.assertIsNone(flow._imported)
+            browse.assert_awaited_once()
+            backend.inspect_recovery.assert_not_awaited()
+            self.assertEqual(self.vault.records(), {self.key: record})
+
     async def test_finish_mixed_export_rechecks_that_a_matching_homepod_is_still_managed(self):
         record = deepcopy(self.record)
         record.update(phase="active", commissioned=True)
@@ -1429,12 +1490,20 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         record["target"]["accessory_key"] = changed_accessory["accessory_key"]
         record["target"]["pairing"]["AccessoryLTPK"] = changed_accessory["accessory_key"]
         await self.vault.put(self.key, record)
+        repeat = text_dump(self.source, changed_accessory)
+        mixed = deepcopy(repeat)
+        mixed["General"].append(labeled_record("disposable-unresolved", bytes(32), "Paired HomeKit Accessory"))
         async with self.flow_environment() as backend:
-            flow = self.flow("reconfigure", entry)
-            content = json.dumps(text_dump(self.source, changed_accessory))
-            result = await flow.async_step_credential_export({"credential_export": content})
-            self.assertEqual(result["reason"], "verification_failed")
-            self.assertIsNone(flow._imported)
+            for name, export, discovery_calls in (("repeat", repeat, 0), ("mixed", mixed, 1)):
+                with (
+                    self.subTest(export=name),
+                    patch.object(config_flow, "discover_devices", AsyncMock(return_value={})) as discover,
+                ):
+                    flow = self.flow("reconfigure", entry)
+                    result = await flow.async_step_credential_export({"credential_export": json.dumps(export)})
+                    self.assertEqual(result["reason"], "verification_failed")
+                    self.assertIsNone(flow._imported)
+                    self.assertEqual(discover.await_count, discovery_calls)
         backend.inspect_recovery.assert_not_called()
         self.assertEqual(entry.data["pins"][self.key], original_pin)
 
@@ -1688,7 +1757,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.provisioner.cancel(self.key)
         saved = self.vault.records()
         entry = fixtures.entry({"device_keys": [self.key]})
-        entry.runtime_data = SimpleNamespace(stopped=False, records=saved)
+        entry.runtime_data = self.loaded_runtime(entry, saved)
         self.hass.config_entries._entries[entry.entry_id] = entry
         identifier = self.target["accessory_id"]
         content = json.dumps(text_dump(self.source, self.accessory))
@@ -1708,8 +1777,12 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             await resume.async_step_manage({"device": self.key})
             result = await resume.async_step_manage_resume({})
             self.assertEqual(result["step_id"], "credentials")
-            await resume.async_step_credential_export({"credential_export": content})
+            result = await self.finish_flow(
+                resume, await resume.async_step_credential_export({"credential_export": content})
+            )
+            self.assertEqual(result["reason"], "reconfigure_successful")
             self.assertEqual(await resume._task, [self.key])
+            entry.runtime_data.accept_inventory.assert_awaited_once()
             backend.inspect_recovery.assert_awaited_once()
         resumed = self.vault.record(self.key)
         self.assertEqual(resumed["phase"], "prepared")
