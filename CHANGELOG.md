@@ -24,6 +24,30 @@ All notable changes to this project will be documented in this file.
 
 - None
 
+## v1.4.3 - 2026-12-05
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- Batch activation checkpoints for HomePods that finish setup at different times, reducing protected storage writes while publishing each device’s sensors as soon as its readings arrive. (#46)
+- Skip discovery when every HomePod in a credential export already matches the configured inventory. (#46)
+
+### 🔄 Other changes
+
+- Simplify the README and make the installation and setup links easier to find. (#45)
+- Set the integration manifest and project version to `1.4.3`.
+
 ## v1.4.2 - 2026-12-02
 
 ### 🚧 Breaking changes
