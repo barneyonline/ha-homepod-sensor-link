@@ -3,6 +3,7 @@
 from __future__ import annotations
 from collections.abc import Collection
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import cast
 from .models import Data, ProvisioningBackend, Record
 from homeassistant.auth.models import User
@@ -38,6 +39,14 @@ def choices(options: dict[str, str], multiple: bool = False, *, dropdown: bool =
     if dropdown:
         config["mode"] = selector.SelectSelectorMode.DROPDOWN
     return selector.SelectSelector(config)
+
+
+@dataclass(frozen=True, repr=False)
+class _ExportInventory:
+    entry: ConfigEntry | None
+    records: dict[str, Record]
+    imported_pins: dict[str, str]
+    managed_pins: dict[str, str]
 
 
 class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -90,30 +99,35 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         matches = {identifier for identifier, _ in imported_pins.items() & managed_pins.items()}
         return bool(identifiers) and all(identifier.lower() in matches for identifier in identifiers)
 
-    def _repeat_export_result(self) -> ConfigFlowResult | None:
+    def _export_inventory(self, records: dict[str, Record] | None = None) -> _ExportInventory | None:
         if self._imported is None or not self._export_import or self._selected_keys:
             return None
-        try:
-            entry = self._current()
-        except UnknownEntry:
-            self._imported = None
-            self._discovery_hosts = []
-            return self.async_abort(reason="verification_failed")
-        if entry is None:
-            return None
-        pins = self._imported["accessories"]
-        records = self._vault.records()
-        managed = self._managed_pins(records, frozenset(entry.data["device_keys"]))
-        if self._only_managed_devices([*self._selected, *pins], pins, managed):
-            return self._finish_repeated_export(entry, records)
-        return None
+        entry = self._current()
+        if records is None:
+            if entry is None:
+                return None
+            records = self._vault.records()
+        keys = frozenset(entry.data["device_keys"]) if entry is not None else frozenset()
+        return _ExportInventory(entry, records, self._imported["accessories"], self._managed_pins(records, keys))
 
-    def _finish_repeated_export(self, entry: ConfigEntry | None, records: dict[str, Record]) -> ConfigFlowResult:
+    def _repeat_export_result(self) -> ConfigFlowResult | None:
+        try:
+            inventory = self._export_inventory()
+        except UnknownEntry:
+            return self._abort_export("verification_failed")
+        return self._finish_repeated_export(inventory) if inventory is not None else None
+
+    def _finish_repeated_export(self, inventory: _ExportInventory) -> ConfigFlowResult | None:
+        pins = inventory.imported_pins
+        if not self._only_managed_devices([*self._selected, *pins], pins, inventory.managed_pins):
+            return None
+        valid = self._valid_import_inventory(inventory.entry, inventory.records)
+        return self._abort_export("import_already_managed" if valid else "verification_failed")
+
+    def _abort_export(self, reason: str) -> ConfigFlowResult:
         self._imported = None
         self._discovery_hosts = []
-        return self.async_abort(
-            reason="import_already_managed" if self._valid_import_inventory(entry, records) else "verification_failed"
-        )
+        return self.async_abort(reason=reason)
 
     async def async_step_reauth(self, entry_data: Data) -> ConfigFlowResult:
         return self.async_show_form(step_id="reauth_confirm", data_schema=vol.Schema({}))
@@ -254,20 +268,12 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._discovered.setdefault(identifier, {"name": record.get("name", "HomePod")})
         for identifier in excluded:
             self._discovered.pop(identifier, None)
-        pins: dict[str, str] | None = None
-        managed: dict[str, str] = {}
-        current_entry: ConfigEntry | None = None
-        if self._imported is not None and self._export_import and not self._selected_keys:
-            pins = self._imported["accessories"]
-            try:
-                current_entry = self._current()
-            except UnknownEntry:
-                self._imported = None
-                self._discovery_hosts = []
-                return self.async_abort(reason="verification_failed")
-            if current_entry is not None:
-                managed = self._managed_pins(records, frozenset(current_entry.data["device_keys"]))
-            eligible = pins.keys() - managed.keys()
+        try:
+            inventory = self._export_inventory(records)
+        except UnknownEntry:
+            return self._abort_export("verification_failed")
+        if inventory is not None:
+            eligible = inventory.imported_pins.keys() - inventory.managed_pins.keys()
             self._discovered = {
                 identifier: details
                 for identifier, details in self._discovered.items()
@@ -275,13 +281,11 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         if not self._discovered:
             matched_existing = False
-            if pins is not None and pins.items() & managed.items():
-                if self._only_managed_devices([*self._selected, *pins], pins, managed):
-                    return self._finish_repeated_export(current_entry, records)
-                if not self._valid_import_inventory(current_entry, records):
-                    self._imported = None
-                    self._discovery_hosts = []
-                    return self.async_abort(reason="verification_failed")
+            if inventory is not None and inventory.imported_pins.items() & inventory.managed_pins.items():
+                if repeated := self._finish_repeated_export(inventory):
+                    return repeated
+                if not self._valid_import_inventory(inventory.entry, inventory.records):
+                    return self._abort_export("verification_failed")
                 matched_existing = True
             if errors:
                 return await self.async_step_discovery_failed(matched_existing=matched_existing)
