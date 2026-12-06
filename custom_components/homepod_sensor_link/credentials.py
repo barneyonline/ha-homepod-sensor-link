@@ -1,7 +1,7 @@
 """Validate selected pinned identities from a protected local administrator bundle."""
 
 from __future__ import annotations
-from .models import Data, Target
+from .models import Data, Record, Target
 
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -22,6 +22,15 @@ def public_targets(targets: list[Target]) -> list[Target]:
         }
         for target in targets
     ]
+
+
+def inventory_pins(records: dict[str, Record]) -> tuple[dict[str, Target], dict[str, Data]]:
+    """Project the config-entry pins from its selected protected records."""
+    pins = {
+        key: public_targets([record["target"]])[0] for key, record in records.items() if "ha_key" in record["target"]
+    }
+    admin_pins = {key: record["source_pin"] for key, record in records.items() if record.get("source_pin")}
+    return pins, admin_pins
 
 
 def _public(secret: str) -> str:

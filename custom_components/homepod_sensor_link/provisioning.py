@@ -180,8 +180,11 @@ async def prepare(
 
 
 class Provisioner:
-    def __init__(self, vault: Vault, backend: ProvisioningBackend, clock: Clock, boot: str) -> None:
+    def __init__(
+        self, vault: Vault, backend: ProvisioningBackend, clock: Clock, boot: str, *, config_entry_id: str
+    ) -> None:
         self.vault, self.backend, self.clock, self.boot = vault, backend, clock, boot
+        self.config_entry_id = config_entry_id
 
     async def _save_inspection(self, key: str, record: Record, revision: object) -> Record:
         if await self.vault.put(key, record, revision=revision):
@@ -203,6 +206,8 @@ class Provisioner:
             if not resume and record.get("error") in ("device_unreachable", "resume_required", "recovery_pending")
             else None
         )
+        # HA saves config-entry changes asynchronously. Record entry membership
+        # when a device is verified or before attempting a pairing write.
         # Following restart, only a fresh read with the existing dedicated key
         # is automatic. Any further pairing write needs explicit Resume.
         try:
@@ -218,7 +223,7 @@ class Provisioner:
                 return await self._save_inspection(key, record, revision), None
             return record, None
         else:
-            record.update(phase="verified", error=None)
+            record.update(phase="verified", error=None, configured_entry_id=self.config_entry_id)
             record.pop("authorised_boot", None)
             revision = self.vault.inspection_revision(key, revision, target)
             if not await self.vault.checkpoint(key, record, revision=revision):
@@ -243,7 +248,7 @@ class Provisioner:
             record["error"] = "pairing_rate_limit"
             return await self._save_inspection(key, record, revision), None
         record["onboarding_attempts"] = attempts + [now]
-        record.update(phase="write_uncertain", error=None)
+        record.update(phase="write_uncertain", error=None, configured_entry_id=self.config_entry_id)
         record["last_onboarding_attempt"] = now
         if not await self.vault.put(key, record, revision=revision):
             return self.vault.record(key), None

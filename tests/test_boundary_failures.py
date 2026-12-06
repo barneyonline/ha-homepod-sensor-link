@@ -111,9 +111,8 @@ class BoundaryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             config_entry_id=native.entry_id, identifiers={("homekit_controller", "synthetic")}, model="HomePod mini"
         )
 
-        with patch.object(
-            onboarding, "_discover_candidates", AsyncMock(return_value={"discovered": {"name": "Candidate"}})
-        ):
+        found = {"discovered": {"name": "Candidate"}}
+        with patch.object(onboarding, "_discover_candidates", AsyncMock(return_value=(found, {}))):
             result = await onboarding.discover_devices(self.hass)
         self.assertEqual(set(result), {"discovered"})
 

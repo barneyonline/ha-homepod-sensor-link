@@ -25,6 +25,10 @@ def candidate(addresses):
     return {"name": "HomePodSensor disposable", "endpoint": {"AccessoryIPs": addresses}}
 
 
+def airplay_candidate(name, *addresses):
+    return {"instance": names.dns_name_key(f"{name}.{names.AIRPLAY_TYPE}"), "name": name, "addresses": set(addresses)}
+
+
 def wire_info(kind, label, address="192.0.2.1", identifier="one", model="HomePod"):
     return AsyncServiceInfo(
         kind,
@@ -42,25 +46,25 @@ def fresh_services():
 
 class MatchingTests(unittest.TestCase):
     def test_unique_addresses_support_ipv4_ipv6_and_multiple_interfaces(self):
-        found = {"one": candidate(["192.0.2.1", "2001:db8::1"]), "two": candidate(["192.0.2.2"])}
+        found = {"one": {"192.0.2.1", "2001:db8::1"}, "two": {"192.0.2.2"}}
         services = [
-            {"name": "Test Room One", "addresses": {"2001:db8::1"}},
-            {"name": "Test Room Two", "addresses": {"192.0.2.2"}},
+            airplay_candidate("Test Room One", "2001:db8::1"),
+            airplay_candidate("Test Room Two", "192.0.2.2"),
         ]
         self.assertEqual(names.friendly_names(found, services), {"one": "Test Room One", "two": "Test Room Two"})
 
     def test_no_match_missing_endpoint_and_ambiguity_in_either_direction_keep_names(self):
         found = {
-            "one": candidate(["192.0.2.1"]),
-            "two": candidate(["192.0.2.2"]),
-            "three": candidate(["192.0.2.2"]),
-            "absent": candidate(["192.0.2.3"]),
-            "native-only": {"name": "Native HomePod"},
+            "one": {"192.0.2.1"},
+            "two": {"192.0.2.2"},
+            "three": {"192.0.2.2"},
+            "absent": {"192.0.2.3"},
+            "native-only": set(),
         }
         services = [
-            {"name": "First", "addresses": {"192.0.2.1"}},
-            {"name": "Duplicate", "addresses": {"192.0.2.1"}},
-            {"name": "Shared", "addresses": {"192.0.2.2"}},
+            airplay_candidate("First", "192.0.2.1"),
+            airplay_candidate("Duplicate", "192.0.2.1"),
+            airplay_candidate("Shared", "192.0.2.2"),
         ]
         before = deepcopy(found)
         self.assertEqual(names.friendly_names(found, services), {})
@@ -115,7 +119,9 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(names, "DISCOVERY_WINDOW", 0),
         ):
             result = await names.discover_airplay(self.hass)
-        self.assertEqual(result, [{"name": "Test Room", "addresses": {"192.0.2.1"}}])
+        self.assertEqual(
+            result, [{"instance": f"test room.{names.AIRPLAY_TYPE}", "name": "Test Room", "addresses": {"192.0.2.1"}}]
+        )
         self.assertNotIn(services["removed"], requested)
         browser.async_cancel.assert_awaited_once()
 
@@ -154,11 +160,15 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.hass.config_entries._entries[native.entry_id] = native
         fresh = {"one": candidate(["192.0.2.1"]), "unmatched": candidate(["192.0.2.2"])}
         with (
-            patch.object(onboarding, "_discover_candidates", AsyncMock(return_value=fresh)),
+            patch.object(
+                onboarding,
+                "_discover_candidates",
+                AsyncMock(return_value=(fresh, {"one": {"192.0.2.1"}, "unmatched": {"192.0.2.2"}})),
+            ),
             patch.object(
                 onboarding,
                 "discover_airplay",
-                AsyncMock(return_value=[{"name": "Test Room", "addresses": {"192.0.2.1"}}]),
+                AsyncMock(return_value=[airplay_candidate("Test Room", "192.0.2.1")]),
             ),
             patch.object(names, "discover_hosts", AsyncMock(side_effect=fresh_services())),
         ):
@@ -173,14 +183,15 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         identifier = self.target["accessory_id"]
         hap, airplay = fresh_services()
         hap = [wire_info(onboarding.HAP_TYPE, "Other sensor", identifier="different-homepod")]
+        found = {identifier: candidate(["192.0.2.1"])}
         with (
             patch.object(
-                onboarding, "_discover_candidates", AsyncMock(return_value={identifier: candidate(["192.0.2.1"])})
+                onboarding, "_discover_candidates", AsyncMock(return_value=(found, {identifier: {"192.0.2.1"}}))
             ),
             patch.object(
                 onboarding,
                 "discover_airplay",
-                AsyncMock(return_value=[{"name": "Test Room", "addresses": {"192.0.2.1"}}]),
+                AsyncMock(return_value=[airplay_candidate("Test Room", "192.0.2.1")]),
             ),
             patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])),
             patch.object(self.vault, "rename", AsyncMock()) as save,
@@ -191,8 +202,8 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.vault.record(self.key)["name"], self.record["name"])
 
     async def test_confirmation_requires_both_current_services_and_keeps_ambiguity(self):
-        candidates = {"one": candidate(["192.0.2.1"])}
-        services = [{"name": "Test Room", "addresses": {"192.0.2.1"}}]
+        candidates = {"one": {"192.0.2.1"}}
+        services = [airplay_candidate("Test Room", "192.0.2.1")]
         hap, airplay = fresh_services()
         cases = (
             ([], airplay),
@@ -214,9 +225,9 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await names.confirmed_names(candidates, []), {})
             discover.assert_not_awaited()
 
-    async def test_dual_stack_confirmation_merges_duplicate_services_and_bounds_requests(self):
-        candidates = {"one": candidate(["192.0.2.1", "2001:db8::1"])}
-        services = [{"name": "Test Room", "addresses": {"192.0.2.1"}}]
+    async def test_dual_stack_confirmation_merges_duplicate_services(self):
+        candidates = {"one": {"192.0.2.1", "2001:db8::1"}}
+        services = [airplay_candidate("Test Room", "192.0.2.1")]
         hap, airplay = fresh_services()
         hap.append(wire_info(onboarding.HAP_TYPE, "HomePodSensor disposable", address="2001:db8::1"))
         airplay.append(wire_info(names.AIRPLAY_TYPE, "Test Room", address="2001:db8::1"))
@@ -224,10 +235,79 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await names.confirmed_names(candidates, services), {"one": "Test Room"})
             self.assertEqual(discover.await_args_list[0].args, (["192.0.2.1", "2001:db8::1"],))
             self.assertEqual(discover.await_args_list[1].args, (["192.0.2.1", "2001:db8::1"], names.AIRPLAY_TYPE))
-        candidates["one"]["endpoint"]["AccessoryIPs"] = [f"192.0.2.{index}" for index in range(1, 100)]
-        with patch.object(names, "discover_hosts", AsyncMock(return_value=[])) as discover:
-            self.assertEqual(await names.confirmed_names(candidates, services), {})
-            self.assertTrue(all(len(call.args[0]) == 64 for call in discover.await_args_list))
+
+    async def test_confirmation_includes_peer_evidence_across_large_address_sets(self):
+        earlier = [f"192.0.2.{index}" for index in range(1, 70)]
+        happy = "198.51.100.1"
+        candidates = {"one": set(earlier), "two": {happy}}
+        services = [
+            airplay_candidate("Test Room", earlier[0]),
+            airplay_candidate("Another Test Room", happy),
+        ]
+        for accessories in (None, {"two"}):
+            with patch.object(names, "discover_hosts", AsyncMock(return_value=[])) as discover:
+                await names.confirmed_names(candidates, services, accessories=accessories)
+                expected = [*sorted(earlier), happy]
+                self.assertEqual([call.args[0] for call in discover.await_args_list], [expected, expected])
+
+    async def test_targeted_name_confirmation_checks_for_fresh_peer_ambiguity(self):
+        candidates = {"one": {"192.0.2.1"}, "two": {"192.0.2.2"}}
+        services = [
+            airplay_candidate("Test Room", "192.0.2.1"),
+            airplay_candidate("Other Test Room", "192.0.2.2"),
+        ]
+        hap, airplay = fresh_services()
+        hap.append(wire_info(onboarding.HAP_TYPE, "Other test sensor", identifier="two"))
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])) as discover:
+            self.assertEqual(
+                await names.confirmed_names(candidates, services, accessories={"one"}, hint_hosts=["192.0.2.3"]), {}
+            )
+        self.assertEqual(discover.await_args_list[0].args, (["192.0.2.1", "192.0.2.2", "192.0.2.3"],))
+        self.assertEqual(
+            discover.await_args_list[1].args, (["192.0.2.1", "192.0.2.2", "192.0.2.3"], names.AIRPLAY_TYPE)
+        )
+
+    async def test_retry_can_confirm_airplay_name_that_was_missing_from_multicast(self):
+        address = "192.0.2.1"
+        candidates = {"one": {address}}
+        hap, airplay = fresh_services()
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])) as discover:
+            self.assertEqual(await names.confirmed_names(candidates, [], accessories={"one"}), {"one": "Test Room"})
+        self.assertEqual(discover.await_args_list[1].args, ([address], names.AIRPLAY_TYPE))
+
+        ambiguous = [airplay_candidate(name, address) for name in ("Test Room", "Other Test Room")]
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])):
+            self.assertEqual(await names.confirmed_names(candidates, ambiguous, accessories={"one"}), {})
+
+        cached_peer = {**candidates, "two": {address}}
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])):
+            self.assertEqual(await names.confirmed_names(cached_peer, [], accessories={"one"}), {})
+
+        cached_endpoint = {"one": {"192.0.2.2"}}
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])):
+            self.assertEqual(await names.confirmed_names(cached_endpoint, ambiguous[1:], accessories={"one"}), {})
+
+        same_label = names.airplay_service(wire_info(names.AIRPLAY_TYPE, " Test Room"))
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])):
+            self.assertEqual(await names.confirmed_names(candidates, [same_label], accessories={"one"}), {})
+
+    async def test_retry_can_name_a_configured_device_absent_from_preliminary_discovery(self):
+        address = "192.0.2.1"
+        hap, airplay = fresh_services()
+        with (
+            patch.object(onboarding, "_discover_candidates", AsyncMock(return_value=({}, {}))),
+            patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])) as discover,
+        ):
+            found = await onboarding.discover_devices(self.hass, [address], name_accessories={"one"})
+        self.assertEqual(found, {"one": {"name": "Test Room", "friendly_name": "Test Room"}})
+        self.assertEqual(discover.await_args_list[0].args, ([address],))
+
+    async def test_distinct_unicode_airplay_instances_do_not_collapse_into_one_match(self):
+        candidates = {"one": {"192.0.2.1"}}
+        hap, _ = fresh_services()
+        airplay = [wire_info(names.AIRPLAY_TYPE, label) for label in ("Straße", "Strasse")]
+        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])):
+            self.assertEqual(await names.confirmed_names(candidates, [], accessories={"one"}), {})
 
     async def test_refresh_persists_names_and_retains_them_when_no_longer_matched(self):
         identifier = self.target["accessory_id"]

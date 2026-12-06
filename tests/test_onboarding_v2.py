@@ -194,7 +194,9 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             inspect_recovery=AsyncMock(return_value={"recovery_admin_verified": True}),
         )
         self.now = [0]
-        self.provisioner = Provisioner(self.vault, self.backend, lambda: self.now[0], boot_id(self.hass))
+        self.provisioner = Provisioner(
+            self.vault, self.backend, lambda: self.now[0], boot_id(self.hass), config_entry_id="disposable-entry"
+        )
 
     async def asyncTearDown(self):
         await self.hass.async_stop(force=True)
@@ -219,7 +221,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_inspects_accepted_key_but_never_writes_without_resume(self):
         await self.vault.put(self.key, self.record)
-        restarted = Provisioner(self.vault, self.backend, lambda: 0, "another-boot")
+        restarted = Provisioner(self.vault, self.backend, lambda: 0, "another-boot", config_entry_id="disposable-entry")
         record, values = await restarted.inspect(self.key)
         self.assertEqual(record["error"], "resume_required")
         self.backend.restore_missing.assert_not_called()
@@ -1029,7 +1031,9 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
                 await backend.read_ha(saved)
             self.assertIn("expected_pairings", self.vault.records()[self.key]["target"])
             rows.append(other)
-            provisioner = Provisioner(self.vault, backend, lambda: self.now[0], boot_id(self.hass))
+            provisioner = Provisioner(
+                self.vault, backend, lambda: self.now[0], boot_id(self.hass), config_entry_id="disposable-entry"
+            )
             verified, values = await provisioner.inspect(self.key)
             self.assertEqual(values, {"humidity": 45, "temperature": 20})
             self.assertEqual(verified["phase"], "verified")
