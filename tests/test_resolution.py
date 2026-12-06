@@ -131,6 +131,10 @@ class DiscoveryResolutionTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(module, "DISCOVERY_WINDOW", 0),
                 ):
                     result = await discover(self.hass)
+                if service_type == onboarding.HAP_TYPE:
+                    found, addresses = result
+                    self.assertEqual(len(addresses), 128)
+                    result = found
                 self.assertEqual(len(result), 128)
                 self.assertEqual(len(requested), 128)
                 self.assertEqual(len(workers), RESOLVE_WORKERS)

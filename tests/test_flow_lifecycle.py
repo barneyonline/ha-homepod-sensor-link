@@ -337,6 +337,8 @@ class FlowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             flow._selected = []
             with patch.object(flow_module, "controller_session", broken):
                 self.assertEqual(await flow._prepare(), [])
+            with patch.object(flow_module, "async_finish_removed_entry_cleanup", AsyncMock(side_effect=OSError())):
+                self.assertEqual(await flow._prepare(), [])
             flow._task = self.hass.loop.create_future()
             flow._task.set_result([])
             self.assertEqual((await flow.async_step_finish())["reason"], "verification_failed")

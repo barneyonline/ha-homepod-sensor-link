@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+import re
 from typing import cast
 from aiohomekit.characteristic_cache import CharacteristicCacheMemory
 from aiohomekit.controller.ip import IpController
@@ -15,6 +17,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import device_registry as dr, config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_platform import async_get_platforms
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
@@ -23,8 +26,9 @@ from .migration import migrate_entry
 from .repairs import create_issue
 from .models import Data
 from .onboarding import discover_devices, refresh_names
-from .credentials import DOMAIN, public_targets
+from .credentials import DOMAIN, inventory_pins, public_targets, validate_target
 from .engine import SafetyFailure
+from .importer import discovery_hosts
 from .vault import async_drain_future, get_vault, Vault
 from .coordinator import (
     Runtime as Runtime,
@@ -38,6 +42,8 @@ from .coordinator import (
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.SENSOR]
+NAME_RETRY_INTERVAL = timedelta(minutes=5)
+GENERIC_SENSOR_NAME = re.compile(r"HomePodSensor(?: [0-9]+ [0-9a-f]+)?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -216,8 +222,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         for key, pin in entry.data.get("admin_pins", {}).items():
             if key not in records or records[key].get("source_pin") != pin:
                 raise SafetyFailure("stored_administrator_changed")
+        # A first pairing may complete before HA flushes the config entry.
+        # Only restore devices already accepted by this exact entry.
+        accepted = {
+            key: record for key, record in records.items() if record.get("configured_entry_id") == entry.entry_id
+        }
+        missing = [key for key in accepted if key not in keys]
+        pins, admin_pins = inventory_pins(accepted)
+        existing_pins, existing_admin_pins = entry.data.get("pins", {}), entry.data.get("admin_pins", {})
+        repair_keys = (
+            set(missing) | (pins.keys() - existing_pins.keys()) | (admin_pins.keys() - existing_admin_pins.keys())
+        )
+        for key in repair_keys:
+            record = accepted[key]
+            target = record["target"]
+            if target["entry_id"] != key:
+                raise SafetyFailure("configured_inventory_changed")
+            validate_target(target, record.get("source_pin"))
+        targets.extend(accepted[key]["target"] for key in missing)
         if len({t["accessory_id"].lower() for t in targets}) != len(targets):
             raise SafetyFailure("duplicate_accessory")
+        if repair_keys:
+            hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    "device_keys": [*keys, *missing],
+                    "pins": {**pins, **existing_pins},
+                    "admin_pins": {**admin_pins, **existing_admin_pins},
+                },
+            )
         zc = await zeroconf.async_get_async_instance(hass)
         controller = IpController(CharacteristicCacheMemory(), zc)
         await cast(Callable[[], Awaitable[None]], controller.async_start)()
@@ -239,18 +273,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
             raise
         raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="setup_failed") from None
 
-    async def update_names() -> None:
+    def records_with_generic_names() -> dict[str, Data]:
+        return {
+            key: record
+            for key, record in runtime.records.items()
+            if GENERIC_SENSOR_NAME.fullmatch(str(record.get("name", "")))
+        }
+
+    async def update_names(generic: dict[str, Data] | None = None) -> None:
         try:
-            discovered = await discover_devices(hass)
+            if generic is None:
+                discovered = await discover_devices(hass)
+            else:
+                accessories = {record["target"]["accessory_id"].lower() for record in generic.values()}
+                hints = dict.fromkeys(
+                    host
+                    for record in runtime.records.values()
+                    for host in discovery_hosts(record["target"].get("pairing", {}))
+                )
+                discovered = await discover_devices(hass, hosts=list(hints), name_accessories=accessories)
             # Only applying metadata needs the lock. Select current records
             # afterwards so discovery cannot resurrect removed devices.
             async with runtime.engine.lock:
                 if runtime.stopped:
                     return
-                await refresh_names(hass, runtime.records, vault, entry_id=entry.entry_id, discovered=discovered)
+                records = runtime.records if generic is None else records_with_generic_names()
+                await refresh_names(hass, records, vault, entry_id=entry.entry_id, discovered=discovered)
         except Exception:
             # Optional metadata must not interrupt sensor monitoring.
             return
+
+    @callback
+    def retry_names(_now: datetime) -> None:
+        task = runtime.name_refresh_task
+        if task is not None and task.done() and (generic := records_with_generic_names()):
+            runtime.name_refresh_task = entry.async_create_background_task(
+                hass, update_names(generic), "HomePod Sensor Link name retry"
+            )
 
     async def started(_hass: HomeAssistant) -> None:
         if runtime.stopped:
@@ -262,6 +321,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         runtime.name_refresh_task = entry.async_create_background_task(
             hass, update_names(), "HomePod Sensor Link name refresh"
         )
+        runtime.cancel_name_retry = async_track_time_interval(hass, retry_names, NAME_RETRY_INTERVAL)
 
     async def stop(_event: Event) -> None:
         await runtime.stop()

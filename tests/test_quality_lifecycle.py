@@ -4,15 +4,16 @@ import asyncio
 from copy import deepcopy
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import CoreState
 
 from custom_components.homepod_sensor_link import sensor
 from custom_components.homepod_sensor_link.config_flow import HomePodSensorLinkFlow
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
-from custom_components.homepod_sensor_link.engine import DeviceState
+from custom_components.homepod_sensor_link.engine import AuthenticationFailure, DeviceState
 from custom_components.homepod_sensor_link.provisioning import make_owned
 import test_onboarding_v2 as fixtures
 from test_recovery import fixture
@@ -30,6 +31,58 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         flow.hass, flow.flow_id, flow.handler = self.hass, "flow", DOMAIN
         flow.context = {"source": source, "entry_id": config.entry_id}
         return flow
+
+    async def test_add_to_loaded_entry_publishes_first_readings_without_waiting_for_poll(self):
+        config, runtime = await self.make_runtime(phase="active")
+        platform = fixtures.sensor_platform(self.hass, config)
+        other = fixture(1)[0]
+        target = make_owned(
+            other["accessory_id"], other["accessory_key"], {"AccessoryIP": "192.0.2.2", "AccessoryPort": 12345}
+        )
+        target.update(source=self.source, recovery=False)
+        key = target["entry_id"]
+        await self.vault.put(key, {**self.record, "target": target, "phase": "prepared"})
+        data = {
+            "device_keys": [self.key, key],
+            "pins": {t["entry_id"]: public_targets([t])[0] for t in (self.target, target)},
+        }
+
+        async def read(candidate):
+            if candidate["entry_id"] == key and not self.backend.restore_missing.await_count:
+                raise AuthenticationFailure()
+            return {"temperature": 22.5, "humidity": 48}
+
+        async def restore(candidate):
+            self.assertEqual(candidate["entry_id"], key)
+            self.assertIn(key, config.data["device_keys"])
+            journal = self.vault.record(key)
+            self.assertEqual(journal["phase"], "write_uncertain")
+            self.assertEqual(journal["configured_entry_id"], config.entry_id)
+            return True
+
+        def add_entities(entities):
+            self.hass.async_create_task(platform.async_add_entities(entities))
+
+        self.backend.read_ha.side_effect = read
+        self.backend.restore_missing.side_effect = restore
+        try:
+            await sensor.async_setup_entry(self.hass, config, add_entities)
+            await runtime.accept_inventory(data)
+            async with asyncio.timeout(5):
+                await self.hass.async_block_till_done(wait_background_tasks=True)
+
+            self.backend.restore_missing.assert_awaited_once()
+            self.assertEqual([call.args[0]["entry_id"] for call in self.backend.read_ha.await_args_list], [key, key])
+            self.assertEqual(self.vault.record(key)["phase"], "active")
+            for kind, value in (("temperature", "22.5"), ("humidity", "48")):
+                self.assertEqual(self.hass.states.get(runtime.entities[key][kind]).state, value)
+            self.backend.read_ha.reset_mock()
+            await runtime.accept_inventory(data)
+            await self.hass.async_block_till_done(wait_background_tasks=True)
+            self.backend.read_ha.assert_not_awaited()
+        finally:
+            await platform.async_reset()
+            await runtime.stop()
 
     async def test_adding_selected_devices_creates_entities_without_reloading_ready_peers(self):
         config, runtime = await self.make_runtime()
@@ -77,6 +130,49 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         finally:
             for cancel in unload:
                 cancel()
+            await runtime.stop()
+
+    async def test_prepared_credentials_start_first_check_for_an_existing_placeholder(self):
+        await self.assert_accept_inventory_schedules_first_check("needs_credentials", cancelled=False)
+
+    async def test_reauthorizing_a_cancelled_prepared_device_starts_its_first_check(self):
+        await self.assert_accept_inventory_schedules_first_check("prepared", cancelled=True)
+
+    async def assert_accept_inventory_schedules_first_check(self, phase, *, cancelled):
+        self.record["cancelled"] = cancelled
+        config, runtime = await self.make_runtime(phase=phase)
+        try:
+            await self.vault.put(self.key, {**self.record, "phase": "prepared", "cancelled": False})
+            with patch.object(runtime, "_check_new_devices", AsyncMock()) as check:
+                await runtime.accept_inventory(dict(config.data))
+                await self.hass.async_block_till_done(wait_background_tasks=True)
+                check.assert_awaited_once_with({self.key})
+        finally:
+            await runtime.stop()
+
+    async def test_initial_check_reports_failures_only_while_runtime_is_available(self):
+        config, runtime = await self.make_runtime()
+
+        async def stop(_check):
+            await runtime.stop()
+
+        try:
+            self.hass.state = CoreState.not_running
+            with patch.object(runtime.engine, "check_all", AsyncMock(side_effect=OSError())) as check:
+                await runtime._check_new_devices({self.key})
+                check.assert_not_awaited()
+                self.hass.state = CoreState.running
+                await runtime._check_new_devices({self.key})
+                check.assert_awaited_once()
+            issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "checks_unavailable")
+            self.assertEqual(issue.config_entry_id, config.entry_id)
+            with (
+                patch.object(runtime.engine, "check_all", AsyncMock(side_effect=stop)),
+                patch.object(runtime, "_publish_inventory") as publish,
+            ):
+                await runtime._check_new_devices({self.key})
+                publish.assert_not_called()
+        finally:
             await runtime.stop()
 
     async def test_repairs_survive_unload_and_clear_on_recovery_or_device_removal(self):
@@ -234,6 +330,32 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["reason"], "verification_failed")
             self.assertEqual(config.data["device_keys"], [])
             self.assertEqual(self.vault.records(), {"unconfigured": orphan})
+        finally:
+            await runtime.stop()
+
+    async def test_airplay_name_write_waits_for_credential_preparation_to_finish(self):
+        config, runtime = await self.make_runtime(phase="active")
+        verifying, resume = asyncio.Event(), asyncio.Event()
+
+        async def inspect(_target):
+            verifying.set()
+            await resume.wait()
+            return {"recovery_admin_verified": True}
+
+        try:
+            async with self.flow_environment() as backend:
+                backend.inspect_recovery.side_effect = inspect
+                flow = self.flow(config)
+                await flow.async_step_reauth_confirm({})
+                progress = await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+                try:
+                    await asyncio.wait_for(verifying.wait(), 1)
+                    self.assertFalse(await self.vault.rename(self.key, "Verified Test Room"))
+                finally:
+                    resume.set()
+                    result = await self.finish_flow(flow, progress)
+                self.assertEqual(result["reason"], "reauth_successful")
+                self.assertTrue(await self.vault.rename(self.key, "Verified Test Room"))
         finally:
             await runtime.stop()
 

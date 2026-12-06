@@ -65,6 +65,10 @@ def conflicting_recovery(hass: HomeAssistant) -> bool:
     )
 
 
+def _ready_for_initial_check(record: Record) -> bool:
+    return record.get("phase") == "prepared" and not record.get("cancelled")
+
+
 def validate_state_location(config_dir: str) -> None:
     storage = Path(config_dir) / ".storage"
     if storage.is_symlink():
@@ -123,6 +127,7 @@ class Runtime:
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
         self.pending_tasks: dict[str, asyncio.Task[None]] = {}
         self.name_refresh_task: asyncio.Task[None] | None = None
+        self.cancel_name_retry: Callable[[], None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
         self._use_startup_samples = False
         self.records: dict[str, Record] = {}
@@ -214,7 +219,11 @@ class Runtime:
             self.engine, operations, self.save_state, self.notify_access, lambda: dt_util.utcnow().timestamp()
         )
         self.provisioner = Provisioner(
-            cast(Vault, self.vault), operations, lambda: dt_util.utcnow().timestamp(), boot_id(self.hass)
+            cast(Vault, self.vault),
+            operations,
+            lambda: dt_util.utcnow().timestamp(),
+            boot_id(self.hass),
+            config_entry_id=self.entry.entry_id,
         )
         self.sync_targets()
         self.coordinator.async_set_updated_data(self.engine.snapshot())
@@ -269,11 +278,40 @@ class Runtime:
                         validate_target(record["target"], record.get("source_pin"))
                     except SafetyFailure:
                         record.update(phase="blocked", error="identity_validation_failed")
+            new_prepared_keys = {
+                key
+                for key, record in selected.items()
+                if _ready_for_initial_check(record) and not _ready_for_initial_check(self.records.get(key, {}))
+            }
             self.records = selected
             self.hass.config_entries.async_update_entry(self.entry, data=data)
             self.sync_targets()
-        self.coordinator.async_set_updated_data(self.engine.snapshot())
+        self._publish_inventory()
+        if new_prepared_keys:
+            self.entry.async_create_background_task(
+                self.hass,
+                self._check_new_devices(new_prepared_keys),
+                "HomePod Sensor Link initial sensor check",
+                eager_start=False,
+            )
         return selected
+
+    def _publish_inventory(self) -> None:
+        # Inventory changes are not full polls and must not reset their interval or health.
+        self.coordinator.data = self.engine.snapshot()
+        self.coordinator.async_update_listeners()
+
+    async def _check_new_devices(self, keys: set[str]) -> None:
+        if self.hass.state != CoreState.running:
+            return
+        try:
+            await self.engine.check_all(partial(self._check_devices, keys))
+        except Exception:
+            create_issue(
+                self.hass, "checks_unavailable", "checks_unavailable", self.entry.entry_id, ir.IssueSeverity.ERROR
+            )
+        if not self.stopped:
+            self._publish_inventory()
 
     def publish(self, target: Target, values: Readings) -> None:
         key = target["entry_id"]
@@ -450,7 +488,7 @@ class Runtime:
                             )
         return self.engine.snapshot()
 
-    async def _check_devices(self) -> None:
+    async def _check_devices(self, new_keys: set[str] | None = None) -> None:
         """Check active devices alongside provisioning under the engine lock."""
         errors: list[Exception] = []
 
@@ -460,7 +498,16 @@ class Runtime:
             except Exception as error:
                 errors.append(error)
 
-        active = [target for target in self.engine.targets if self.records[target["entry_id"]]["phase"] == "active"]
+        records = self.records
+        if new_keys is not None:
+            records = {
+                key: record for key, record in records.items() if key in new_keys and _ready_for_initial_check(record)
+            }
+        active = [
+            target
+            for target in self.engine.targets
+            if (key := target["entry_id"]) in records and records[key]["phase"] == "active"
+        ]
         interrupted: set[str] = set()
         inspections_complete = asyncio.Event()
         activations: dict[str, asyncio.Task[None]] = {}
@@ -486,7 +533,7 @@ class Runtime:
                 for target in active:
                     group.create_task(check(partial(self.engine.check_target, target)))
                 async with asyncio.TaskGroup() as inspections:
-                    for key, record in self.records.items():
+                    for key, record in records.items():
                         if record["phase"] not in ("active", "transition_required") and record["target"].get("owned"):
                             inspections.create_task(check(partial(inspect, key)))
                 # Release the queued activation batch after the pending reads
@@ -507,7 +554,11 @@ class Runtime:
         # Count the whole inspection, including any wait for its vault commits.
         recent_reports = {key for key, started in verified_reports.items() if now - started < INTERVAL}
         await self.engine.check_targets(
-            [target for target in self.engine.targets if target["entry_id"] not in checked],
+            [
+                target
+                for target in self.engine.targets
+                if target["entry_id"] in records and target["entry_id"] not in checked
+            ],
             verified_reports=recent_reports,
         )
 
@@ -729,6 +780,9 @@ class Runtime:
         self.stopped = True
         self._startup_samples.clear()
         self.watchdog.stop()
+        if self.cancel_name_retry is not None:
+            self.cancel_name_retry()
+            self.cancel_name_retry = None
         if self.name_refresh_task is not None:
             self.name_refresh_task.cancel()
             await asyncio.gather(self.name_refresh_task, return_exceptions=True)

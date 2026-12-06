@@ -6,7 +6,7 @@ from .models import Data
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from collections.abc import AsyncIterator, Callable, Awaitable
-from zeroconf import ServiceStateChange, Zeroconf
+from zeroconf import BadTypeInNameException, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncZeroconf, AsyncServiceBrowser, AsyncServiceInfo
 
 
@@ -19,7 +19,7 @@ from aiohomekit.controller.ip import IpController
 from aiohomekit.zeroconf import HomeKitService
 from homeassistant.components import zeroconf
 
-from .directed_discovery import discover_hosts
+from .directed_discovery import canonical_service_name, discover_hosts
 from .credentials import DOMAIN
 from .backend import HomeKitBackend
 from .names import discover_airplay, confirmed_names
@@ -49,7 +49,9 @@ async def controller_session(hass: HomeAssistant) -> AsyncIterator[tuple[IpContr
             raise OSError("discovery_cleanup_failed") from None
 
 
-async def _discover_candidates(hass: HomeAssistant, hosts: list[str] | None = None) -> dict[str, Data]:
+async def _discover_candidates(
+    hass: HomeAssistant, hosts: list[str] | None = None
+) -> tuple[dict[str, Data], dict[str, set[str]]]:
     """Actively browse before resolving, rather than snapshot a partial cache."""
     zc = await zeroconf.async_get_async_instance(hass)
     names: set[str] = set()
@@ -73,7 +75,7 @@ async def _discover_candidates(hass: HomeAssistant, hosts: list[str] | None = No
     async def resolve(name: str, info: AsyncServiceInfo | None = None) -> tuple[str, Data] | None:
         try:
             if info is None:
-                info = AsyncServiceInfo(HAP_TYPE, name)
+                info = AsyncServiceInfo(HAP_TYPE, canonical_service_name(name, HAP_TYPE))
                 if not await info.async_request(zc.zeroconf, DISCOVERY_RESOLVE_TIMEOUT):
                     return None
             description = HomeKitService.from_service_info(info)
@@ -83,25 +85,35 @@ async def _discover_candidates(hass: HomeAssistant, hosts: list[str] | None = No
                 "name": description.name,
                 "endpoint": HomeKitBackend._endpoint(description.addresses, description.port),
             }
-        except (ValueError, OSError):
+        except (BadTypeInNameException, OSError, ValueError):
             # One stale/unresolvable service must not hide healthy candidates.
             return None
 
-    # Directed replies already contain fresh records: parse them before waiting
-    # for network resolution, retaining their precedence over browser results.
+    # Prefer fresh directed replies if the shared browser still has an older endpoint.
     direct_results = [await resolve(info.name, info) for info in directed]
-    results = [*await resolve_all(names, resolve), *direct_results]
-    return {result[0]: result[1] for result in results if result is not None}
+    results = [result for result in [*await resolve_all(names, resolve), *direct_results] if result is not None]
+    found = dict(results)
+    # Alternate advertisements are useful vetoes for naming only. Keep
+    # the preferred endpoint separately for actual sensor access.
+    evidence: dict[str, set[str]] = {}
+    for identifier, candidate in results:
+        evidence.setdefault(identifier, set()).update(candidate["endpoint"]["AccessoryIPs"])
+    return found, evidence
 
 
-async def discover_devices(hass: HomeAssistant, hosts: list[str] | None = None) -> dict[str, Data]:
+async def discover_devices(
+    hass: HomeAssistant,
+    hosts: list[str] | None = None,
+    *,
+    name_accessories: set[str] | None = None,
+) -> dict[str, Data]:
     """Only public candidate metadata; pins always come from trusted records."""
     # Browser results may come from HA's cache. Confirm proposed associations
     # from fresh wire replies before using addresses to change a device name.
-    found, services = await asyncio.gather(_discover_candidates(hass, hosts), discover_airplay(hass))
-    names = await confirmed_names(found, services)
+    (found, candidates), services = await asyncio.gather(_discover_candidates(hass, hosts), discover_airplay(hass))
+    names = await confirmed_names(candidates, services, accessories=name_accessories, hint_hosts=hosts or ())
     for identifier, name in names.items():
-        found[identifier].update(name=name, friendly_name=name)
+        found.setdefault(identifier, {}).update(name=name, friendly_name=name)
     return found
 
 

@@ -22,7 +22,7 @@ from homeassistant.helpers import selector
 
 from . import async_finish_removed_entry_cleanup
 from .backend import HomeKitBackend
-from .credentials import DOMAIN, public_targets
+from .credentials import DOMAIN, inventory_pins
 from .onboarding import discover_devices, controller_session
 from .provisioning import AccessoryPinRequired, prepare
 import uuid
@@ -576,10 +576,19 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_verify()
 
     async def _prepare(self) -> list[str]:
-        results: list[str] = []
         try:
             if not await async_finish_removed_entry_cleanup(self.hass):
-                return results
+                return []
+            async with self._vault.preparing_devices():
+                return await self._prepare_devices()
+        except Exception:
+            return []
+        finally:
+            self._imported = None
+
+    async def _prepare_devices(self) -> list[str]:
+        results: list[str] = []
+        try:
             current = self._current()
             preferred_keys = frozenset(current.data["device_keys"]) if current else frozenset()
             imported = cast(Data, self._imported)
@@ -654,8 +663,6 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return results
         except Exception:
             return results
-        finally:
-            self._imported = None
 
     async def async_step_verify(self, user_input: Data | None = None) -> ConfigFlowResult:
         if not self._task.done():
@@ -677,12 +684,9 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raise SafetyFailure("verification_failed")
         if len({records[key]["target"]["accessory_id"].lower() for key in all_keys}) != len(all_keys):
             raise SafetyFailure("verification_failed")
-        pins = {
-            key: public_targets([records[key]["target"]])[0] for key in all_keys if "ha_key" in records[key]["target"]
-        }
+        pins, admin_pins = inventory_pins({key: records[key] for key in all_keys})
         if current and any(pins.get(key) != value for key, value in current.data.get("pins", {}).items()):
             raise SafetyFailure("verification_failed")
-        admin_pins = {key: records[key]["source_pin"] for key in all_keys if records[key].get("source_pin")}
         if current and any(admin_pins.get(key) != value for key, value in current.data.get("admin_pins", {}).items()):
             raise SafetyFailure("verification_failed")
         return {"device_keys": all_keys, "pins": pins, "admin_pins": admin_pins}

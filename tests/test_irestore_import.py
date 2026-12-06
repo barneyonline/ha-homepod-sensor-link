@@ -1606,7 +1606,9 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             return await self.finish_flow(flow, await flow.async_step_credential_export({"credential_export": content}))
 
         async def rename_during_read(*args, **kwargs):
-            await self.vault.rename(self.key, "Renamed HomePod")
+            record = self.vault.record(self.key)
+            record["name"] = "Renamed HomePod"
+            await self.vault.put(self.key, record)
             return {"temperature": 20, "humidity": 40}
 
         async with self.flow_environment() as backend:

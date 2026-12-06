@@ -2,12 +2,12 @@
 
 import asyncio
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant import loader
 from homeassistant.components import sensor as core_sensor
@@ -23,7 +23,7 @@ from homeassistant.helpers.start import async_at_started
 from custom_components import homepod_sensor_link as integration
 from custom_components.homepod_sensor_link import coordinator as runtime_module
 from custom_components.homepod_sensor_link import config_flow, onboarding, sensor
-from custom_components.homepod_sensor_link.credentials import DOMAIN
+from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
 from custom_components.homepod_sensor_link.provisioning import make_owned
 from custom_components.homepod_sensor_link.sensor import Measurement
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure
@@ -931,6 +931,136 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await runtime.stop()
+
+    async def test_name_discovery_retries_generic_names_without_renaming_named_peers(self):
+        config, peer = await self.prepare_mixed_entry()
+        peer_key = peer["entry_id"]
+        generic_name = "HomePodSensor 123456 AB12"
+        await self.vault.rename(self.key, generic_name)
+        await self.vault.rename(peer_key, "HomePodSensor Studio")
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_or_create(
+            config_entry_id=config.entry_id, identifiers={(DOMAIN, self.key)}, name=generic_name
+        )
+        registry.async_update_device(device.id, name_by_user="My Test HomePod")
+        started = []
+        retry_started, release_retry = asyncio.Event(), asyncio.Event()
+        cancel_timer = Mock()
+
+        async def discover(_hass, *, hosts, name_accessories):
+            self.assertEqual(name_accessories, {self.target["accessory_id"]})
+            self.assertEqual(hosts, ["192.0.2.1"])
+            retry_started.set()
+            await release_retry.wait()
+            return {
+                self.target["accessory_id"]: {"friendly_name": "Verified Test HomePod"},
+                peer["accessory_id"]: {"friendly_name": "Other Test Name"},
+            }
+
+        with (
+            self.network_boundary(),
+            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            patch.object(
+                integration, "async_at_started", side_effect=lambda hass, cb: started.append(cb) or (lambda: None)
+            ),
+            patch.object(integration, "async_track_time_interval", create=True, return_value=cancel_timer) as timer,
+            patch.object(integration, "discover_devices", AsyncMock(return_value={})) as discovery,
+            patch.object(integration, "refresh_names", onboarding.refresh_names),
+        ):
+            await integration.async_setup_entry(self.hass, config)
+            runtime = config.runtime_data
+            try:
+                with patch.object(runtime.coordinator, "async_refresh", AsyncMock()):
+                    await started[0](self.hass)
+                await runtime.name_refresh_task
+                self.assertEqual(self.vault.record(self.key)["name"], generic_name)
+                timer.assert_called_once()
+                _, tick, interval = timer.call_args.args
+                self.assertEqual(interval, timedelta(minutes=5))
+                now = datetime.now()
+
+                discovery.side_effect = OSError()
+                tick(now)
+                await runtime.name_refresh_task
+                self.assertEqual(discovery.await_count, 2)
+                self.assertEqual(self.vault.record(self.key)["name"], generic_name)
+
+                discovery.side_effect = discover
+                tick(now)
+                await asyncio.wait_for(retry_started.wait(), 1)
+                task = runtime.name_refresh_task
+                self.assertFalse(runtime.engine.lock.locked())
+                tick(now)
+                self.assertIs(runtime.name_refresh_task, task)
+                release_retry.set()
+                await task
+                self.assertEqual(self.vault.record(self.key)["name"], "Verified Test HomePod")
+                self.assertEqual(runtime.records[self.key]["name"], "Verified Test HomePod")
+                self.assertEqual(self.vault.record(peer_key)["name"], "HomePodSensor Studio")
+                self.assertEqual(registry.async_get(device.id).name, "Verified Test HomePod")
+                self.assertEqual(registry.async_get(device.id).name_by_user, "My Test HomePod")
+                tick(now)
+                self.assertIs(runtime.name_refresh_task, task)
+                self.assertEqual(discovery.await_count, 3)
+            finally:
+                release_retry.set()
+                await runtime.stop()
+            cancel_timer.assert_called_once()
+
+    async def test_startup_restores_only_inventory_already_accepted_by_its_entry(self):
+        await self.assert_startup_recovers_inventory(listed=False)
+
+    async def test_startup_restores_pins_for_already_listed_accepted_device(self):
+        await self.assert_startup_recovers_inventory(listed=True)
+
+    async def assert_startup_recovers_inventory(self, *, listed):
+        config, peer = await self.prepare_mixed_entry()
+        peer_key = peer["entry_id"]
+        record = self.vault.record(peer_key)
+        record["configured_entry_id"] = config.entry_id
+        record["target"]["source"] = self.source
+        record["source_pin"] = self.record["source_pin"]
+        await self.vault.put(peer_key, record)
+        orphan = make_owned("other-disposable-device", self.target["accessory_key"], {})
+        orphan_key = orphan["entry_id"]
+        await self.vault.put(orphan_key, {"target": orphan, "phase": "active", "configured_entry_id": "other-entry"})
+        # Simulate the config entry still on disk when the initial pairing finished.
+        keys = [self.key, peer_key] if listed else [self.key]
+        self.hass.config_entries.async_update_entry(config, data={"device_keys": keys})
+        with (
+            self.network_boundary(),
+            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            patch.object(integration, "async_at_started", return_value=lambda: None),
+        ):
+            await integration.async_setup_entry(self.hass, config)
+            try:
+                self.assertEqual(config.data["device_keys"], [self.key, peer_key])
+                self.assertEqual(config.data["pins"][peer_key], public_targets([peer])[0])
+                self.assertEqual(config.data["admin_pins"][peer_key], record["source_pin"])
+                self.assertNotIn(orphan_key, config.runtime_data.records)
+                self.backend.restore_missing.assert_not_awaited()
+            finally:
+                await config.runtime_data.stop()
+
+    async def test_startup_rejects_mismatched_accepted_inventory_key(self):
+        await self.assert_startup_rejects_mismatched_inventory(listed=False)
+
+    async def test_startup_rejects_mismatched_accepted_pins_for_listed_device(self):
+        await self.assert_startup_rejects_mismatched_inventory(listed=True)
+
+    async def assert_startup_rejects_mismatched_inventory(self, *, listed):
+        config, peer = await self.prepare_mixed_entry()
+        peer_key = peer["entry_id"]
+        record = self.vault.record(peer_key)
+        record["configured_entry_id"] = config.entry_id
+        record["target"]["entry_id"] = "wrong-disposable-key"
+        await self.vault.put(peer_key, record)
+        keys = [self.key, peer_key] if listed else [self.key]
+        self.hass.config_entries.async_update_entry(config, data={"device_keys": keys})
+        with self.network_boundary() as controller, self.assertRaises(ConfigEntryNotReady):
+            await integration.async_setup_entry(self.hass, config)
+        self.assertEqual(config.data["device_keys"], keys)
+        controller.async_start.assert_not_awaited()
 
     async def test_expired_changed_missing_and_pending_preflight_samples_are_read_again(self):
         for reason in ("expired", "future", "identity_changed", "missing", "pending", "replaced", "no_preflight"):

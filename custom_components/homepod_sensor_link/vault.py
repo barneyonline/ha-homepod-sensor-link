@@ -124,6 +124,7 @@ class Vault:
         self._data: Data | None = None
         self._accessory_index: tuple[dict[str, Record], dict[str, list[str]]] | None = None
         self._checkpoint_batch: _CheckpointBatch | None = None
+        self._preparing = 0
 
     @property
     def data(self) -> Data:
@@ -232,6 +233,16 @@ class Vault:
         self._checkpoint_batch = None
         async with self.lock:
             yield
+
+    @asynccontextmanager
+    async def preparing_devices(self) -> AsyncIterator[None]:
+        """Keep optional name writes out of revision-sensitive credential checks."""
+        async with self.lock:
+            self._preparing += 1
+        try:
+            yield
+        finally:
+            self._preparing -= 1
 
     async def put(
         self, key: str, record: Record, *, revision: object | None = None, new_accessory: bool = False
@@ -355,7 +366,7 @@ class Vault:
     async def rename(self, key: str, name: str) -> bool:
         """Merge optional metadata without replacing newer credential/policy state."""
         async with self._exclusive_write():
-            if key not in self.data["records"]:
+            if self._preparing or key not in self.data["records"]:
                 return False
             data = deepcopy(self.data)
             data["records"][key]["name"] = name

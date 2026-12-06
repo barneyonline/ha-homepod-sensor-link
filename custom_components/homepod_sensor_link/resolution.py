@@ -8,7 +8,9 @@ from collections.abc import Awaitable, Callable, Iterable
 RESOLVE_WORKERS = 32
 
 
-async def resolve_all[T, R](values: Iterable[T], resolve: Callable[[T], Awaitable[R]]) -> list[R]:
+async def resolve_all[T, R](
+    values: Iterable[T], resolve: Callable[[T], Awaitable[R]], *, limit: int = RESOLVE_WORKERS
+) -> list[R]:
     """Retain all results in input order, draining workers on failure or cancel."""
     # Snapshot the browser's mutable inventory before workers yield. Keep all
     # services, but avoid a task and request for every untrusted advertisement.
@@ -22,7 +24,7 @@ async def resolve_all[T, R](values: Iterable[T], resolve: Callable[[T], Awaitabl
         for index, value in pending:
             results[index] = await resolve(value)
 
-    workers = [asyncio.create_task(worker()) for _ in range(min(RESOLVE_WORKERS, len(items)))]
+    workers = [asyncio.create_task(worker()) for _ in range(min(limit, len(items)))]
     try:
         await asyncio.gather(*workers)
     except BaseException:

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.data_entry_flow import FlowResultType
+from zeroconf import ServiceStateChange
 
 from custom_components.homepod_sensor_link import onboarding, config_flow
 from custom_components.homepod_sensor_link.importer import parse_export
@@ -71,6 +72,42 @@ class DirectedDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(found), 4)
         discover.assert_awaited_once_with(hosts)
         browser.async_cancel.assert_awaited_once()
+
+    async def test_name_retry_keeps_older_addresses_as_evidence_without_using_them_as_endpoints(self):
+        shared, preferred = "192.0.2.1", "192.0.2.2"
+        direct = [
+            SimpleNamespace(name="First Device", id="one", model="HomePod", addresses=[shared], port=12345),
+            SimpleNamespace(name="Peer Device", id="two", model="HomePod", addresses=[preferred], port=12345),
+        ]
+        cached = SimpleNamespace(
+            name="Cached peer", id="two", model="HomePod", addresses=[shared], port=23456, async_request=AsyncMock()
+        )
+        browser = SimpleNamespace(async_cancel=AsyncMock())
+
+        def start(_zeroconf, kind, *, handlers):
+            handlers[0](None, kind, cached.name, ServiceStateChange.Added)
+            return browser
+
+        with (
+            patch.object(
+                onboarding.zeroconf,
+                "async_get_async_instance",
+                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
+            ),
+            patch.object(onboarding, "AsyncServiceBrowser", side_effect=start),
+            patch.object(onboarding, "AsyncServiceInfo", return_value=cached),
+            patch.object(onboarding, "discover_hosts", AsyncMock(return_value=direct)),
+            patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=lambda info: info)),
+            patch.object(onboarding, "DISCOVERY_WINDOW", 0),
+            patch.object(onboarding, "confirmed_names", AsyncMock(return_value={})) as confirm,
+        ):
+            found = await onboarding.discover_devices(self.hass, [shared, preferred], name_accessories={"one"})
+
+        self.assertEqual(found["two"]["endpoint"]["AccessoryIPs"], [preferred])
+        self.assertNotIn("name_addresses", found["two"])
+        candidates, _ = confirm.await_args.args
+        self.assertEqual(candidates["two"], {shared, preferred})
+        self.assertEqual(confirm.await_args.kwargs["hint_hosts"], [shared, preferred])
 
 
 class DirectedFlowTests(unittest.IsolatedAsyncioTestCase):

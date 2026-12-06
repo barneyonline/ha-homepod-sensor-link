@@ -286,7 +286,7 @@ class ControllerIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_and_backend_never_accept_native_entry_credentials(self):
         with (
             patch.object(self.hass.config_entries, "async_entries", side_effect=AssertionError("foreign lookup")),
-            patch.object(onboarding, "_discover_candidates", AsyncMock(return_value={})),
+            patch.object(onboarding, "_discover_candidates", AsyncMock(return_value=({}, {}))),
             patch.object(onboarding, "discover_airplay", AsyncMock(return_value=[])),
         ):
             self.assertEqual(await onboarding.discover_devices(self.hass), {})
