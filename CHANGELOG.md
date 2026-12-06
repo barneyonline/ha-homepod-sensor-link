@@ -18,12 +18,34 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
-- Start the first sensor check immediately after adding a HomePod to an existing integration, removing the wait for the five-minute poll.
-- Retry AirPlay name discovery every five minutes in the background for HomePods with a generic `HomePodSensor` name.
+- None
 
 ### 🔄 Other changes
 
 - None
+
+## v1.4.4 - 2026-12-06
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- Start the first sensor check immediately after adding a HomePod to an existing integration, removing the wait for the five-minute poll. (#48)
+- Retry AirPlay name discovery every five minutes in the background for HomePods with a generic `HomePodSensor` name. (#48)
+
+### 🔄 Other changes
+
+- Set the integration manifest and project version to `1.4.4`.
 
 ## v1.4.3 - 2026-12-05
 
