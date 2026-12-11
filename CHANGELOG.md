@@ -18,11 +18,33 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
-- Finish startup after the first authenticated HomePod reading. The remaining HomePods are checked in the background, and Home Assistant retries setup when all HomePods are unreachable.
+- None
 
 ### 🔄 Other changes
 
 - None
+
+## v1.4.5 - 2026-12-11
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- Finish startup after the first authenticated HomePod reading. The remaining HomePods are checked in the background, and Home Assistant retries setup when all HomePods are unreachable. (#50)
+
+### 🔄 Other changes
+
+- Set the integration manifest and project version to `1.4.5`.
 
 ## v1.4.4 - 2026-12-06
 
