@@ -39,7 +39,7 @@ from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
 from .engine import INTERVAL, RecoveryEngine, SafetyFailure, AuthenticationFailure, DeviceState
 from .provisioning import Provisioner, boot_id
-from .vault import Vault, VaultStates
+from .vault import Vault, VaultStates, async_drain_future
 from .watchdog import HeartbeatWatchdog
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,6 +55,12 @@ class _StartupSample:
     target: Target
     reported_at: datetime
     captured_at: float
+
+
+@dataclass(frozen=True)
+class _StartupHandoff:
+    forward_platforms: Callable[[], Awaitable[None]]
+    ready: asyncio.Future[None]
 
 
 def conflicting_recovery(hass: HomeAssistant) -> bool:
@@ -126,12 +132,16 @@ class Runtime:
         self.entities: dict[str, dict[str, str]] = {}
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
         self.pending_tasks: dict[str, asyncio.Task[None]] = {}
+        self.preflight_task: asyncio.Task[None] | None = None
+        self._preflight_state_dirty = False
         self.name_refresh_task: asyncio.Task[None] | None = None
         self.cancel_name_retry: Callable[[], None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
         self._use_startup_samples = False
+        self.setup_pending = False
         self.records: dict[str, Record] = {}
         self.stopped = self.closed = False
+        self._stop_lock = asyncio.Lock()
         self._runtime_listener: Callable[[], None] | None = None
         self.watchdog = HeartbeatWatchdog(
             hass,
@@ -199,7 +209,7 @@ class Runtime:
             self.saved,
             verify_publication=self.verify_publication,
             automatic_recovery=True,
-            is_active=lambda: not self.stopped and not conflicting_recovery(self.hass),
+            is_active=lambda: not self.stopped and not self.setup_pending and not conflicting_recovery(self.hass),
             check_completed=self.watchdog.completed,
         )
         self.backend.write_allowed = self.engine.is_active
@@ -307,9 +317,7 @@ class Runtime:
         try:
             await self.engine.check_all(partial(self._check_devices, keys))
         except Exception:
-            create_issue(
-                self.hass, "checks_unavailable", "checks_unavailable", self.entry.entry_id, ir.IssueSeverity.ERROR
-            )
+            self._report_check_failure()
         if not self.stopped:
             self._publish_inventory()
 
@@ -372,12 +380,41 @@ class Runtime:
         self.publish(target, values)
         return values
 
-    async def preflight(self, on_verified: Callable[[], Awaitable[None]] | None = None) -> None:
+    async def start_preflight(self, forward_platforms: Callable[[], Awaitable[None]]) -> None:
+        """Wait for setup to be ready while owning the remaining probes."""
+        self.setup_pending = True
+        handoff = _StartupHandoff(forward_platforms, self.hass.loop.create_future())
+
+        async def run() -> None:
+            try:
+                await self.preflight(handoff)
+            except Exception:
+                if not handoff.ready.done():
+                    raise
+                self._report_check_failure()
+
+        task = self.preflight_task = self.entry.async_create_background_task(
+            self.hass, run(), "HomePod Sensor Link startup probes", eager_start=False
+        )
+        await asyncio.wait((handoff.ready, task), return_when=asyncio.FIRST_COMPLETED)
+        if not handoff.ready.done():
+            await task
+
+    async def stop_preflight(self) -> None:
+        if (task := self.preflight_task) is not None:
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.preflight_task = None
+
+    async def preflight(self, handoff: _StartupHandoff | None = None) -> None:
         """Fresh read-only startup probes; no repair counters or pairing writes."""
         self._startup_samples.clear()
+        handoff_checkpoint: Snapshot | None = None
+        forwarding_started = False
 
         async def probe(target: Target) -> str:
-            nonlocal on_verified
+            nonlocal handoff_checkpoint, forwarding_started
             state = self.engine.states[target["entry_id"]]
             if state.blocked:
                 return "blocked"
@@ -387,6 +424,7 @@ class Runtime:
                 state.status = "authentication_failed"
             except SafetyFailure:
                 state.status, state.blocked, state.reason = "blocked", True, "identity_validation_failed"
+                self._preflight_state_dirty = True
                 await self.notify(target, state, False)
             except Exception:
                 state.status, state.auth_failures, state.auth_since = "unreachable", 0, None
@@ -396,20 +434,62 @@ class Runtime:
                     self.readings[target["entry_id"]][0],
                     self.hass.loop.time(),
                 )
-                if on_verified is not None:
-                    start_platforms, on_verified = on_verified, None
-                    await start_platforms()
+                if handoff is not None and not forwarding_started:
+                    forwarding_started = True
+                    await handoff.forward_platforms()
+                    current = asyncio.current_task()
+                    if any(task is not current and not task.done() for task in probes):
+                        # Keep forwarding and the initial journal write inside
+                        # setup's rollback boundary before handing off the peers.
+                        snapshot = self.engine.snapshot()
+                        await self.save_state(snapshot)
+                        handoff_checkpoint = snapshot
+                        handoff.ready.set_result(None)
                 return "verified"
             return state.status
 
         async with self.engine.lock:
-            async with asyncio.TaskGroup() as group:
-                # Observe a child cancellation immediately. TaskGroup cancels
-                # and drains the peers before releasing the engine lock.
-                results = await asyncio.gather(*(group.create_task(probe(target)) for target in self.engine.targets))
-            await self.save_state(self.engine.snapshot())
-        if results and all(result == "unreachable" for result in results):
-            raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="unreachable")
+            try:
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        probes = [group.create_task(probe(target), eager_start=False) for target in self.engine.targets]
+                        # Observe cancelled probes immediately and let TaskGroup
+                        # alone cancel and drain peers, even if shutdown overlaps unload.
+                        results = [task.result() async for task in asyncio.as_completed(probes)]
+                except BaseException:
+                    # After handoff, completed safety checks must survive even
+                    # when unload cancels the unfinished peers.
+                    if handoff_checkpoint is not None:
+                        await self._save_preflight_state(handoff_checkpoint)
+                    raise
+                try:
+                    if handoff_checkpoint is not None:
+                        self._publish_inventory()
+                finally:
+                    await self._save_preflight_state(handoff_checkpoint)
+                if results and all(result == "unreachable" for result in results):
+                    raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="unreachable")
+            except BaseException:
+                if handoff is not None and handoff_checkpoint is None:
+                    # Keep waiting refreshes from running before setup rolls back.
+                    self.stopped = True
+                raise
+
+    async def _save_preflight_state(self, checkpoint: Snapshot | None) -> None:
+        snapshot = self.engine.snapshot()
+        if checkpoint is None:
+            await self.save_state(snapshot)
+        elif snapshot != checkpoint:
+            await self._persist_preflight_checkpoint(snapshot)
+
+    async def _persist_preflight_checkpoint(self, snapshot: Snapshot) -> None:
+        self._preflight_state_dirty = True
+        # Shutdown must drain even a save still waiting for the vault lock.
+        save = asyncio.create_task(self.save_state(snapshot))
+        cancellation = await async_drain_future(save)
+        save.result()
+        if cancellation is not None:
+            raise cancellation
 
     async def startup_refresh(self) -> None:
         """Use a recent preflight read once, keeping subsequent checks fresh."""
@@ -457,12 +537,13 @@ class Runtime:
         try:
             result = await self._update()
         except Exception:
-            create_issue(
-                self.hass, "checks_unavailable", "checks_unavailable", self.entry.entry_id, ir.IssueSeverity.ERROR
-            )
+            self._report_check_failure()
             raise UpdateFailed("HomePod sensor checks could not complete") from None
         ir.async_delete_issue(self.hass, DOMAIN, "checks_unavailable")
         return result
+
+    def _report_check_failure(self) -> None:
+        create_issue(self.hass, "checks_unavailable", "checks_unavailable", self.entry.entry_id, ir.IssueSeverity.ERROR)
 
     async def _update(self) -> Snapshot:
         if conflicting_recovery(self.hass):
@@ -591,6 +672,9 @@ class Runtime:
     async def save_state(self, current: Snapshot) -> None:
         self.saved.update(current)
         await self.store.async_save(deepcopy(self.saved))
+        # Peers can discover a new block while the initial checkpoint is saving.
+        if self._preflight_state_dirty and current == self.engine.snapshot():
+            self._preflight_state_dirty = False
 
     def public_snapshot(self) -> list[Data]:
         return [
@@ -775,28 +859,36 @@ class Runtime:
         clear_device_issues(self.hass, key)
 
     async def stop(self) -> None:
-        if self.closed:
-            return
-        self.stopped = True
-        self._startup_samples.clear()
-        self.watchdog.stop()
-        if self.cancel_name_retry is not None:
-            self.cancel_name_retry()
-            self.cancel_name_retry = None
-        if self.name_refresh_task is not None:
-            self.name_refresh_task.cancel()
-            await asyncio.gather(self.name_refresh_task, return_exceptions=True)
-        for task in self.pending_tasks.values():
-            task.cancel()
-        await asyncio.gather(*list(self.pending_tasks.values()), return_exceptions=True)
-        if self._runtime_listener is not None:
-            self._runtime_listener()
-            self._runtime_listener = None
-        await self.coordinator.async_shutdown()
-        self.measurement_listeners.clear()
-        if hasattr(self, "engine"):
-            async with self.engine.lock:
+        async with self._stop_lock:
+            if self.closed:
+                return
+            self.stopped = True
+            await self.stop_preflight()
+            self._startup_samples.clear()
+            self.watchdog.stop()
+            if self.cancel_name_retry is not None:
+                self.cancel_name_retry()
+                self.cancel_name_retry = None
+            if self.name_refresh_task is not None:
+                self.name_refresh_task.cancel()
+                await asyncio.gather(self.name_refresh_task, return_exceptions=True)
+            for task in self.pending_tasks.values():
+                task.cancel()
+            await asyncio.gather(*list(self.pending_tasks.values()), return_exceptions=True)
+            if self._runtime_listener is not None:
+                self._runtime_listener()
+                self._runtime_listener = None
+            await self.coordinator.async_shutdown()
+            self.measurement_listeners.clear()
+            if hasattr(self, "engine"):
+                async with self.engine.lock:
+                    try:
+                        if self._preflight_state_dirty:
+                            await self._persist_preflight_checkpoint(self.engine.snapshot())
+                    except Exception:
+                        self._report_check_failure()
+                    finally:
+                        await cast(Callable[[], Awaitable[None]], self.controller.async_stop)()
+            else:
                 await cast(Callable[[], Awaitable[None]], self.controller.async_stop)()
-        else:
-            await cast(Callable[[], Awaitable[None]], self.controller.async_stop)()
-        self.closed = True
+            self.closed = True

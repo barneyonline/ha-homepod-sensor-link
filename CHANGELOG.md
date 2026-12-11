@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
-- None
+- Finish startup after the first authenticated HomePod reading. The remaining HomePods are checked in the background, and Home Assistant retries setup when all HomePods are unreachable.
 
 ### 🔄 Other changes
 
