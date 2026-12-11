@@ -95,6 +95,12 @@ async def _drain_cleanup(cleanup: Awaitable[None], *, propagate_cancellation: bo
     return task.result()[0]
 
 
+async def _stop_runtime(runtime: Runtime) -> None:
+    error = await _drain_cleanup(runtime.stop(), propagate_cancellation=False)
+    if error is not None:
+        raise error
+
+
 async def _finish_entry_cleanup(
     hass: HomeAssistant, pending: _EntryCleanup, state: ConfigEntryState
 ) -> BaseException | None:
@@ -171,6 +177,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
             try:
                 # If teardown fails, surviving entities must stop reporting
                 # readings from the failed setup.
+                await active.stop_preflight()
                 active.discard_startup_readings()
             finally:
                 try:
@@ -258,7 +265,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         runtime = Runtime(hass, entry, targets, controller, zc, vault)
         await runtime.initialize()
         entry.runtime_data = runtime
-        await runtime.preflight(forward_platforms)
+        await runtime.start_preflight(forward_platforms)
         if platform_setup is None:
             await forward_platforms()
     except BaseException as error:
@@ -324,8 +331,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         runtime.cancel_name_retry = async_track_time_interval(hass, retry_names, NAME_RETRY_INTERVAL)
 
     async def stop(_event: Event) -> None:
-        await runtime.stop()
+        await _stop_runtime(runtime)
 
+    runtime.setup_pending = False
     entry.async_on_unload(async_at_started(hass, started))
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop))
     return True
@@ -334,7 +342,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    await entry.runtime_data.stop()
+    # The platforms are already gone. Let HA commit the unloaded state even
+    # if the caller is cancelled while the runtime drains its probes.
+    await _stop_runtime(entry.runtime_data)
     if hass.data.get(OWNER) == entry.entry_id:
         hass.data.pop(OWNER)
     return True

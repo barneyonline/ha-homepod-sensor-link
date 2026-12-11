@@ -125,6 +125,7 @@ class Vault:
         self._accessory_index: tuple[dict[str, Record], dict[str, list[str]]] | None = None
         self._checkpoint_batch: _CheckpointBatch | None = None
         self._preparing = 0
+        self._unsaved_blocks: Snapshot = {}
 
     @property
     def data(self) -> Data:
@@ -362,6 +363,7 @@ class Vault:
             data["records"].pop(key, None)
             data["states"].pop(key, None)
             await self._commit(data)
+            self._unsaved_blocks.pop(key, None)
 
     async def rename(self, key: str, name: str) -> bool:
         """Merge optional metadata without replacing newer credential/policy state."""
@@ -378,7 +380,24 @@ class Vault:
             # Inventory mutations replace their own copies under this lock.
             # Keep unchanged credentials shared; isolate the caller's state.
             data = {**self.data, "states": deepcopy(states)}
-            await self._commit(data)
+            try:
+                await self._commit(data)
+            except Exception:
+                # Keep observed blocks across an in-process reload if the
+                # final write failed and the runtime was shut down.
+                self._unsaved_blocks.update(
+                    {key: state for key, state in data["states"].items() if state.get("blocked")}
+                )
+                raise
+            self._unsaved_blocks.clear()
+
+    async def load_states(self) -> Snapshot:
+        if self._unsaved_blocks:
+            async with self._exclusive_write():
+                blocks = {key: state for key, state in self._unsaved_blocks.items() if key in self.data["records"]}
+                await self._commit({**self.data, "states": {**self.data["states"], **blocks}})
+                self._unsaved_blocks.clear()
+        return deepcopy(self.data["states"])
 
     async def pause_flow(self, flow_id: str) -> None:
         async with self._exclusive_write():
@@ -430,6 +449,7 @@ class Vault:
 
             task = self.hass.loop.run_in_executor(None, delete)
             await self._finish_io(task, {"version": 2, "records": {}, "states": {}})
+            self._unsaved_blocks.clear()
 
 
 async def get_vault(hass: HomeAssistant) -> Vault:
@@ -446,7 +466,7 @@ class VaultStates:
         self.vault = vault
 
     async def async_load(self) -> Snapshot:
-        return deepcopy(self.vault.data["states"])
+        return await self.vault.load_states()
 
     async def async_save(self, states: Snapshot) -> None:
         await self.vault.save_states(states)

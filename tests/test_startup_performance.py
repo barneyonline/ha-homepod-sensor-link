@@ -26,7 +26,8 @@ from custom_components.homepod_sensor_link import config_flow, onboarding, senso
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
 from custom_components.homepod_sensor_link.provisioning import make_owned
 from custom_components.homepod_sensor_link.sensor import Measurement
-from custom_components.homepod_sensor_link.engine import AuthenticationFailure
+from custom_components.homepod_sensor_link.engine import AuthenticationFailure, SafetyFailure
+from custom_components.homepod_sensor_link.vault import Vault
 import test_onboarding_v2 as fixtures
 import test_runtime_failures as lifecycle
 from test_boundary_failures import native_config
@@ -49,18 +50,23 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def prepare_mixed_entry(self):
         config = await self.prepare_entry()
-        peer = make_owned("synthetic-peer", self.target["accessory_key"], {})
+        return config, await self.add_active_peer(config, "synthetic-peer")
+
+    async def add_active_peer(self, config, accessory_id):
+        peer = make_owned(accessory_id, self.target["accessory_key"], {})
         peer["recovery"] = False
         await self.vault.put(peer["entry_id"], {"target": peer, "phase": "active"})
-        self.hass.config_entries.async_update_entry(config, data={"device_keys": [self.key, peer["entry_id"]]})
-        return config, peer
+        self.hass.config_entries.async_update_entry(
+            config, data={"device_keys": [*config.data["device_keys"], peer["entry_id"]]}
+        )
+        return peer
 
     async def add_sensors(self, config, platform):
         entities = []
         await sensor.async_setup_entry(self.hass, config, entities.extend)
         await platform.async_add_entities(entities)
 
-    async def test_healthy_reports_reach_ha_before_a_stalled_preflight_peer_finishes(self):
+    async def test_setup_and_healthy_reports_finish_before_a_stalled_preflight_peer(self):
         self.enable_native_sensor_platform()
         config, peer = await self.prepare_mixed_entry()
         begun, forwarded, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -87,17 +93,19 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(2):
                     await begun.wait()
                     await forwarded.wait()
-                self.assertFalse(setup.done())
+                self.assertTrue(await asyncio.wait_for(asyncio.shield(setup), 2))
+                self.assertIs(config.state, ConfigEntryState.LOADED)
                 runtime = config.runtime_data
                 await runtime.verify_publication(self.target)
                 self.assertEqual(set(runtime.entities[self.key]), {"temperature", "humidity"})
                 with self.assertRaises(OSError):
                     await runtime.verify_publication(peer)
                 release.set()
-                self.assertTrue(await asyncio.wait_for(setup, 2))
+                await asyncio.wait_for(runtime.preflight_task, 2)
                 fwd.assert_awaited_once()
                 self.assertEqual(self.backend.read_ha.await_count, 2)
                 self.assertEqual(runtime.engine.states[peer["entry_id"]].status, "unreachable")
+                self.assertEqual(runtime.coordinator.data[peer["entry_id"]]["status"], "unreachable")
                 self.assertEqual(runtime.engine.states[self.key].auth_failures, 0)
                 self.backend.restore_missing.assert_not_awaited()
                 self.assertTrue(await self.hass.config_entries.async_unload(config.entry_id))
@@ -111,6 +119,246 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(setup, return_exceptions=True)
                 if config.state is ConfigEntryState.LOADED:
                     await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_slow_peer_publishes_after_core_starts_and_its_read_is_reused(self):
+        self.enable_native_sensor_platform()
+        self.hass.state = CoreState.not_running
+        config, peer = await self.prepare_mixed_entry()
+        release = asyncio.Event()
+
+        async def read(target):
+            if target["entry_id"] == peer["entry_id"]:
+                await release.wait()
+            return {"temperature": 21, "humidity": 45}
+
+        self.backend.read_ha.side_effect = read
+        with (
+            self.native_network_boundary(),
+            patch.object(integration, "async_at_started", async_at_started),
+            patch.object(integration, "discover_devices", AsyncMock(return_value={})),
+        ):
+            try:
+                self.assertTrue(await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2))
+                runtime = config.runtime_data
+                await asyncio.wait_for(self.hass.async_start(), 2)
+                self.assertIs(self.hass.state, CoreState.running)
+                self.assertFalse(runtime.preflight_task.done())
+                with self.assertRaises(OSError):
+                    await runtime.verify_publication(peer)
+                release.set()
+                await asyncio.wait_for(runtime.preflight_task, 2)
+                await self.hass.async_block_till_done()
+                await runtime.verify_publication(peer)
+                self.assertEqual(runtime.engine.states[peer["entry_id"]].status, "healthy")
+                self.assertEqual(self.backend.read_ha.await_count, 2)
+                self.backend.restore_missing.assert_not_awaited()
+            finally:
+                release.set()
+                if config.state is ConfigEntryState.LOADED:
+                    await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_unload_cancels_stalled_preflight_before_stopping_controller(self):
+        self.enable_native_sensor_platform()
+        config, peer = await self.prepare_mixed_entry()
+        draining, drained, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def read(target):
+            if target["entry_id"] == peer["entry_id"]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    draining.set()
+                    await release.wait()
+                    drained.set()
+            return {"temperature": 21, "humidity": 45}
+
+        self.backend.read_ha.side_effect = read
+        with self.native_network_boundary() as controller:
+            self.assertTrue(await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2))
+            runtime = config.runtime_data
+            probes = runtime.preflight_task
+            unload = asyncio.create_task(self.hass.config_entries.async_unload(config.entry_id))
+            shutdown = None
+            try:
+                await asyncio.wait_for(draining.wait(), 2)
+                # HA can cancel the entry's background tasks while unload is draining.
+                probes.cancel()
+                unload.cancel()
+                shutdown = asyncio.create_task(runtime.stop())
+                await asyncio.sleep(0)
+                controller.async_stop.assert_not_awaited()
+                self.assertFalse(unload.done())
+                self.assertFalse(shutdown.done())
+            finally:
+                release.set()
+                self.assertTrue(await asyncio.wait_for(unload, 2))
+                if shutdown is not None:
+                    await asyncio.wait_for(shutdown, 2)
+            self.assertTrue(probes.cancelled())
+            self.assertTrue(drained.is_set())
+            self.assertNotIn(peer["entry_id"], runtime.readings)
+            self.assertIs(config.state, ConfigEntryState.NOT_LOADED)
+            self.assertNotIn(integration.OWNER, self.hass.data)
+            controller.async_stop.assert_awaited_once()
+
+    async def test_cancelled_setup_persists_identity_block_observed_during_initial_checkpoint(self):
+        self.enable_native_sensor_platform()
+        config, rejected = await self.prepare_mixed_entry()
+        rejected_key = rejected["entry_id"]
+        saving, reject_identity, identity_rejected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        save_state = runtime_module.Runtime.save_state
+
+        async def read(target):
+            if target["entry_id"] == rejected_key:
+                await reject_identity.wait()
+                identity_rejected.set()
+                raise SafetyFailure("synthetic_identity_validation_failed")
+            return {"temperature": 21, "humidity": 45}
+
+        async def save(runtime, snapshot):
+            if not snapshot[rejected_key]["blocked"]:
+                saving.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # A write in progress can commit the older snapshot while draining.
+                    await save_state(runtime, snapshot)
+            else:
+                await save_state(runtime, snapshot)
+
+        self.backend.read_ha.side_effect = read
+        with self.native_network_boundary(), patch.object(runtime_module.Runtime, "save_state", save):
+            setup = asyncio.create_task(self.hass.config_entries.async_setup(config.entry_id))
+            try:
+                await asyncio.wait_for(saving.wait(), 2)
+                with self.assertLogs(runtime_module.__name__, level="WARNING"):
+                    reject_identity.set()
+                    await asyncio.wait_for(identity_rejected.wait(), 2)
+                self.assertTrue(config.runtime_data.engine.states[rejected_key].blocked)
+            finally:
+                setup.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(setup, 2)
+        restored = await Vault(self.hass).load()
+        self.assertTrue(restored.data["states"][rejected_key]["blocked"])
+
+    async def test_unload_persists_late_identity_block_with_another_probe_stalled(self):
+        self.enable_native_sensor_platform()
+        config, stalled = await self.prepare_mixed_entry()
+        rejected = await self.add_active_peer(config, "synthetic-rejected-peer")
+        rejected_key = rejected["entry_id"]
+        reject_identity, identity_rejected = asyncio.Event(), asyncio.Event()
+        saving, release_save = asyncio.Event(), asyncio.Event()
+        save_state = runtime_module.Runtime.save_state
+
+        async def read(target):
+            if target["entry_id"] == stalled["entry_id"]:
+                await asyncio.Event().wait()
+            if target["entry_id"] == rejected_key:
+                await reject_identity.wait()
+                identity_rejected.set()
+                raise SafetyFailure("synthetic_identity_validation_failed")
+            return {"temperature": 21, "humidity": 45}
+
+        async def save(runtime, snapshot):
+            if snapshot[rejected_key]["blocked"]:
+                saving.set()
+                await release_save.wait()
+            await save_state(runtime, snapshot)
+
+        self.backend.read_ha.side_effect = read
+        with self.native_network_boundary(), patch.object(runtime_module.Runtime, "save_state", save):
+            try:
+                self.assertTrue(await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2))
+                runtime = config.runtime_data
+                probes = runtime.preflight_task
+                with self.assertLogs(runtime_module.__name__, level="WARNING"):
+                    reject_identity.set()
+                    await asyncio.wait_for(identity_rejected.wait(), 2)
+                self.assertTrue(runtime.engine.states[rejected_key].blocked)
+                # Also exercise shutdown cancelling the task before unload begins.
+                probes.cancel()
+                unload = asyncio.create_task(self.hass.config_entries.async_unload(config.entry_id))
+                try:
+                    await asyncio.wait_for(saving.wait(), 2)
+                    probes.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(unload.done())
+                finally:
+                    release_save.set()
+                    self.assertTrue(await asyncio.wait_for(unload, 2))
+                self.assertTrue(probes.cancelled())
+            finally:
+                if config.state is ConfigEntryState.LOADED:
+                    await self.hass.config_entries.async_unload(config.entry_id)
+        restored = await Vault(self.hass).load()
+        self.assertTrue(restored.data["states"][rejected_key]["blocked"])
+
+    async def test_failed_background_checkpoint_reports_a_repair_and_retries_on_unload(self):
+        self.enable_native_sensor_platform()
+        commit = self.vault._commit
+        for retry_fails in (False, True):
+            with self.subTest(retry_fails=retry_fails):
+                config, peer = await self.prepare_mixed_entry()
+                peer_key = peer["entry_id"]
+                release = asyncio.Event()
+                attempts = 0
+
+                async def read(target):
+                    if target["entry_id"] == peer_key:
+                        await release.wait()
+                        raise SafetyFailure("synthetic_identity_validation_failed")
+                    return {"temperature": 21, "humidity": 45}
+
+                async def write(data, index=None):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 2 or (attempts == 3 and retry_fails):
+                        raise OSError("synthetic journal failure")
+                    await commit(data, index)
+
+                self.backend.read_ha.side_effect = read
+                with (
+                    self.native_network_boundary() as controller,
+                    patch.object(self.vault, "_commit", side_effect=write),
+                ):
+                    try:
+                        self.assertTrue(
+                            await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2)
+                        )
+                        self.assertEqual(attempts, 1)
+                        runtime = config.runtime_data
+                        with self.assertLogs(runtime_module.__name__, level="WARNING"):
+                            release.set()
+                            await asyncio.wait_for(runtime.preflight_task, 2)
+                        self.assertIs(config.state, ConfigEntryState.LOADED)
+                        await runtime.verify_publication(self.target)
+                        self.assertTrue(runtime.coordinator.data[peer_key]["blocked"])
+                        self.assertEqual(attempts, 2)
+                        self.assertIsNotNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "checks_unavailable"))
+                    finally:
+                        release.set()
+                        if config.state is ConfigEntryState.LOADED:
+                            self.assertTrue(await self.hass.config_entries.async_unload(config.entry_id))
+                    self.assertEqual(attempts, 3)
+                    controller.async_stop.assert_awaited_once()
+                if not retry_fails:
+                    restored = await Vault(self.hass).load()
+                    self.assertTrue(restored.data["states"][peer_key]["blocked"])
+                else:
+                    self.backend.read_ha.reset_mock()
+                    with self.native_network_boundary():
+                        self.assertTrue(
+                            await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2)
+                        )
+                        try:
+                            self.assertTrue(config.runtime_data.engine.states[peer_key].blocked)
+                            self.backend.read_ha.assert_awaited_once()
+                        finally:
+                            self.assertTrue(await self.hass.config_entries.async_unload(config.entry_id))
+                    restored = await Vault(self.hass).load()
+                    self.assertTrue(restored.data["states"][peer_key]["blocked"])
+                ir.async_delete_issue(self.hass, DOMAIN, "checks_unavailable")
 
     async def test_failed_preflight_quiesces_queued_refresh_before_platform_teardown(self):
         config = await self.prepare_entry()
@@ -168,6 +416,43 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(setup, return_exceptions=True)
                 if refresh is not None:
                     await asyncio.gather(refresh, return_exceptions=True)
+
+    async def test_cancelled_setup_does_not_release_queued_checks_after_successful_final_save(self):
+        config = await self.prepare_entry()
+        self.hass.state = CoreState.running
+        saving, finish_save, refresh_queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        check_devices = AsyncMock()
+
+        async def save(_runtime, _state):
+            saving.set()
+            await finish_save.wait()
+            self.hass.loop.call_soon(setup.cancel)
+
+        async def refresh():
+            refresh_queued.set()
+            await config.runtime_data.engine.check_all(check_devices)
+
+        with (
+            self.network_boundary(),
+            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            patch.object(runtime_module.Runtime, "save_state", save),
+        ):
+            setup = asyncio.create_task(integration.async_setup_entry(self.hass, config))
+            update = None
+            try:
+                await asyncio.wait_for(saving.wait(), 2)
+                update = asyncio.create_task(refresh())
+                await asyncio.wait_for(refresh_queued.wait(), 2)
+                finish_save.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(setup, 2)
+                await asyncio.wait_for(update, 2)
+                check_devices.assert_not_awaited()
+            finally:
+                finish_save.set()
+                await asyncio.gather(setup, return_exceptions=True)
+                if update is not None:
+                    await asyncio.gather(update, return_exceptions=True)
 
     async def test_failed_setup_rolls_back_forwarding_and_drains_probes(self):
         for failure in ("forward", "journal", "cancel", "probe_cancelled", "rollback_refused", "rollback_failed"):
@@ -748,16 +1033,16 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.hass.data.pop(integration.OWNER)
 
     async def test_unreachable_sensor_still_prevents_setup_without_name_discovery(self):
+        self.enable_native_sensor_platform()
         config, _ = await self.prepare_mixed_entry()
         self.backend.read_ha.side_effect = OSError()
         with (
-            self.network_boundary() as controller,
-            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            self.native_network_boundary() as controller,
             patch.object(self.hass.config_entries, "async_forward_entry_setups", AsyncMock()) as forward,
             patch.object(integration, "refresh_names", AsyncMock()) as names,
-            self.assertRaises(ConfigEntryNotReady),
         ):
-            await integration.async_setup_entry(self.hass, config)
+            self.assertFalse(await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2))
+        self.assertIs(config.state, ConfigEntryState.SETUP_RETRY)
         self.assertEqual(self.backend.read_ha.await_count, 2)
         self.assertEqual(config.runtime_data.entities, {})
         self.assertEqual(config.runtime_data._startup_samples, {})

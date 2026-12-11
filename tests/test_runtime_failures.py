@@ -107,6 +107,7 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
         fake = SimpleNamespace(
             initialize=AsyncMock(side_effect=OSError()),
             stop=AsyncMock(side_effect=OSError()),
+            stop_preflight=AsyncMock(),
             discard_startup_readings=lambda: None,
             closed=False,
         )
@@ -165,6 +166,9 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
                 start_watchdog.assert_not_called()
                 refresh.assert_not_awaited()
             with patch.object(self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+                with patch.object(runtime, "stop", AsyncMock(side_effect=OSError())), self.assertRaises(OSError):
+                    await integration.async_unload_entry(self.hass, config)
+                self.assertEqual(self.hass.data[integration.OWNER], config.entry_id)
                 await integration.async_unload_entry(self.hass, config)
             self.assertNotIn(integration.OWNER, self.hass.data)
 
