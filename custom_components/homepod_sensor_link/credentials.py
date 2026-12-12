@@ -33,6 +33,10 @@ def inventory_pins(records: dict[str, Record]) -> tuple[dict[str, Target], dict[
     return pins, admin_pins
 
 
+def administrator_pin(source: Data) -> Data:
+    return {k: v for k, v in source.items() if k != "iOSDeviceLTSK"}
+
+
 def _public(secret: str) -> str:
     return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(secret)).public_key().public_bytes_raw().hex()
 
@@ -54,7 +58,7 @@ def validate_target(target: Target, source_pin: Data | None = None) -> Data:
                 or _public(source["iOSDeviceLTSK"]) != source["iOSDeviceLTPK"].lower()
             ):
                 raise ValueError
-            if source_pin and source_pin != {k: v for k, v in source.items() if k != "iOSDeviceLTSK"}:
+            if source_pin and source_pin != administrator_pin(source):
                 raise ValueError
         return data
     except Exception:

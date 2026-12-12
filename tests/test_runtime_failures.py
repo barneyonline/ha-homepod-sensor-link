@@ -244,8 +244,10 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
             runtime.records[self.key]["target"].pop("source")
             self.assertFalse(await runtime.set_recovery(self.key, True))
             runtime.records[self.key]["target"]["source"] = self.source
+            await self.vault.put(self.key, runtime.records[self.key])
             self.assertTrue(await runtime.set_recovery(self.key, True))
             runtime.records[self.key]["phase"] = "active"
+            await self.vault.put(self.key, runtime.records[self.key])
             self.assertTrue(await runtime.set_recovery(self.key, False))
             self.assertNotIn("source", runtime.records[self.key]["target"])
             await runtime.remove_device("not-managed")
@@ -265,7 +267,7 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
             await runtime.stop()
 
     async def test_failed_automatic_repair_alerts_and_successful_retry_clears_it_silently(self):
-        _, runtime = await self.make_runtime()
+        _, runtime = await self.make_runtime(phase="active")
         engine = runtime.engine
         failure_id = f"{DOMAIN}_{self.key}"
         updates = []

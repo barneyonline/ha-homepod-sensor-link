@@ -15,7 +15,7 @@ from custom_components.homepod_sensor_link import vault as vault_module
 from custom_components.homepod_sensor_link.coordinator import validate_state_location
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, RecoveryPaused, SafetyFailure
 from custom_components.homepod_sensor_link.importer import parse_export
-from custom_components.homepod_sensor_link.provisioning import prepare
+from custom_components.homepod_sensor_link.provisioning import CredentialAction, prepare
 import test_onboarding_v2 as fixtures
 from test_recovery import keypair
 
@@ -286,7 +286,7 @@ class DurableEdgeTests(unittest.IsolatedAsyncioTestCase):
                 [identifier],
                 {"controllers": [self.source]},
                 {identifier: {"name": "Disposable HomePod"}},
-                force_validate=True,
+                action=CredentialAction.REAUTH,
                 required_key=self.key,
             )
         )
@@ -491,6 +491,10 @@ class DurableEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys, [self.key])
         backend.inspect_recovery.assert_not_called()
         self.record["phase"] = "needs_credentials"
+        # Without an administrator pin, still reject the dedicated controller
+        # as a candidate before probing the next identity.
+        self.record.pop("source_pin")
+        self.record["target"].pop("source")
         await self.vault.put(self.key, self.record)
         source = {**self.source, "iOSPairingId": self.target["ha_id"]}
         imported["controllers"] = [source, self.source]
@@ -518,6 +522,8 @@ class DurableEdgeTests(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaises(SafetyFailure):
             await prepare(self.hass, self.vault, backend, list(found), list(found), imported, found)
+        backend.inspect_recovery.assert_not_awaited()
+        imported["controllers"] = [self.source]
         backend.inspect_recovery.side_effect = SafetyFailure()
         keys = await prepare(self.hass, self.vault, backend, list(found), list(found), imported, found)
         self.assertEqual(self.vault.records()[keys[0]]["phase"], "needs_credentials")

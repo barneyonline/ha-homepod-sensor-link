@@ -23,6 +23,16 @@ PUBLICATION_WINDOW = 3600
 PUBLICATION_MAX_ATTEMPTS = 3
 
 
+def recent_attempts(now: float, *histories: list[float]) -> list[float]:
+    """Retain future reservations on a backwards clock jump."""
+    return sorted({t for attempts in histories for t in attempts if now - t < WINDOW})
+
+
+def attempt_limit_reached(now: float, attempts: list[float]) -> bool:
+    """Apply one rolling budget to provisioning and automatic recovery."""
+    return len(attempts) >= MAX_ATTEMPTS or bool(attempts and now - attempts[-1] < COOLDOWN)
+
+
 class AuthenticationFailure(Exception):
     """A fresh session explicitly rejected the controller identity."""
 
@@ -155,6 +165,7 @@ class RecoveryEngine:
         automatic_recovery: bool = True,
         is_active: Callable[[], bool] | None = None,
         check_completed: Callable[[str], None] | None = None,
+        can_repair: Callable[[str], bool] | None = None,
     ) -> None:
         self.targets = targets
         self.backend = backend
@@ -166,6 +177,7 @@ class RecoveryEngine:
         self.automatic_recovery = automatic_recovery
         self.is_active = is_active or (lambda: True)
         self.check_completed = check_completed or (lambda _key: None)
+        self.can_repair = can_repair or (lambda _key: True)
         if states is not None and not isinstance(states, dict):
             raise SafetyFailure("invalid_persisted_state")
         self.started = clock()
@@ -173,7 +185,11 @@ class RecoveryEngine:
         self.lock = asyncio.Lock()
 
     def snapshot(self) -> Snapshot:
-        return {key: value.public() for key, value in self.states.items()}
+        now = self.clock()
+        snapshot = {key: value.public() for key, value in self.states.items()}
+        for state in snapshot.values():
+            state["attempts"] = recent_attempts(now, state["attempts"])
+        return snapshot
 
     async def check_all(self, check_devices: Callable[[], Awaitable[None]] | None = None) -> None:
         if check_devices is None and self.lock.locked():
@@ -204,8 +220,7 @@ class RecoveryEngine:
         state = self.states[target["entry_id"]]
         now = self.clock()
         state.last_checked = now
-        # Retain future timestamps on a backwards clock jump: fail closed.
-        state.attempts = [t for t in state.attempts if now - t < WINDOW]
+        state.attempts = recent_attempts(now, state.attempts)
         state.publication_attempts = [t for t in state.publication_attempts if now - t < PUBLICATION_WINDOW]
         if state.blocked:
             return
@@ -282,9 +297,12 @@ class RecoveryEngine:
         if not self.automatic_recovery or not target.get("recovery", True):
             state.reason = "automatic_recovery_disabled"
             return
+        if not self.can_repair(target["entry_id"]):
+            state.reason = "resume_required"
+            return
         if state.auth_failures < 3 or now - state.auth_since < GRACE or now - self.started < GRACE:
             return
-        if len(state.attempts) >= MAX_ATTEMPTS or (state.attempts and now - state.attempts[-1] < COOLDOWN):
+        if attempt_limit_reached(now, state.attempts):
             state.status, state.reason = "cooldown", "repair_rate_limit"
             await self.notify(target, state, False)
             return

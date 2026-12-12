@@ -99,6 +99,7 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             target.update(source=self.source, recovery=True)
             key = target["entry_id"]
             await self.vault.put(key, {"target": target, "name": "New pending device", "phase": "prepared"})
+            runtime.engine.clock = lambda: 30
             runtime.engine.states[self.key].attempts = [10]
             data = {
                 "device_keys": [self.key, key],
@@ -211,6 +212,7 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config, runtime = await self.make_runtime()
         runtime.records[self.key].update(phase="active", commissioned=True)
         await self.vault.put(self.key, runtime.records[self.key])
+        runtime.engine.clock = lambda: 30
         runtime.engine.states[self.key].attempts = [10, 20]
         try:
             flow = self.flow(config)
@@ -246,9 +248,10 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             for stopped in (False, True):
                 runtime.stopped = stopped
                 flow = self.flow(config)
-                flow._task = self.hass.loop.create_future()
-                flow._task.set_result([self.key])
                 async with self.flow_environment():
+                    await flow.async_step_reauth_confirm({})
+                    flow._task = self.hass.loop.create_future()
+                    flow._task.set_result([self.key])
                     self.assertEqual((await flow.async_step_finish())["reason"], "verification_failed")
         finally:
             await runtime.stop()
@@ -360,7 +363,7 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await runtime.stop()
 
     async def test_removal_while_recording_verification_failure_wins(self):
-        config, runtime = await self.make_runtime()
+        config, runtime = await self.make_runtime(phase="needs_credentials")
         put = self.vault.put
 
         async def remove_before_put(key, record, **kwargs):
@@ -370,11 +373,20 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         try:
             async with self.flow_environment() as backend:
                 backend.read_ha.side_effect = OSError()
-                flow = self.flow(config)
-                await flow.async_step_reauth_confirm({})
+                # Only manual setup records a resumable verification failure.
+                flow = self.flow(config, "reconfigure")
+                identifier = self.target["accessory_id"]
+                flow._selected = flow._recovery_ids = [identifier]
+                flow._discovered = {identifier: {"name": "Disposable HomePod"}}
                 with patch.object(self.vault, "put", side_effect=remove_before_put) as save_failure:
                     result = await self.finish_flow(
-                        flow, await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+                        flow,
+                        await flow.async_step_credential_manual(
+                            {
+                                "controller_id": self.source["iOSPairingId"],
+                                "controller_private_key": self.source["iOSDeviceLTSK"],
+                            }
+                        ),
                     )
                     save_failure.assert_awaited_once()
             self.assertEqual(result["reason"], "verification_failed")
@@ -384,24 +396,22 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await runtime.stop()
 
     async def test_reauth_failure_cannot_replace_a_newer_vault_checkpoint(self):
-        config, runtime = await self.make_runtime()
-        put = self.vault.put
+        config, runtime = await self.make_runtime(phase="needs_credentials")
         latest = {**self.vault.record(self.key), "phase": "write_uncertain", "onboarding_attempts": [900]}
 
-        async def checkpoint_before_put(key, record, **kwargs):
-            await put(key, latest)
-            return await put(key, record, **kwargs)
+        async def checkpoint_before_failure(*args, **kwargs):
+            await self.vault.put(self.key, latest)
+            raise OSError()
 
         try:
             async with self.flow_environment() as backend:
-                backend.read_ha.side_effect = OSError()
+                backend.read_ha.side_effect = checkpoint_before_failure
                 flow = self.flow(config)
                 await flow.async_step_reauth_confirm({})
-                with patch.object(self.vault, "put", side_effect=checkpoint_before_put) as save_failure:
-                    result = await self.finish_flow(
-                        flow, await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
-                    )
-                    save_failure.assert_awaited_once()
+                result = await self.finish_flow(
+                    flow, await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+                )
+                backend.read_ha.assert_awaited_once()
             self.assertEqual(result["reason"], "verification_failed")
             self.assertEqual(self.vault.record(self.key), latest)
         finally:
@@ -440,9 +450,9 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 config, data={**config.data, "device_keys": [self.key, peer_key]}
             )
             async with self.flow_environment():
-                self.assertTrue(await runtime.set_recovery(self.key, False))
                 flow = self.flow(config)
-                flow._selected_keys = {self.target["accessory_id"].lower(): self.key, "disposable-peer": peer_key}
+                await flow.async_step_reauth_confirm({})
+                self.assertTrue(await runtime.set_recovery(self.key, False))
                 flow._task = self.hass.loop.create_future()
                 flow._task.set_result([peer_key])
                 async with runtime.engine.lock:
@@ -451,7 +461,7 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     finish = asyncio.create_task(flow.async_step_finish())
                     await asyncio.sleep(0)
                 self.assertTrue(await enabled)
-                self.assertEqual((await finish)["reason"], "verification_failed")
+                self.assertEqual((await finish)["reason"], "reauth_partial")
                 self.assertTrue(runtime.records[self.key]["target"]["recovery"])
         finally:
             await runtime.stop()
@@ -467,7 +477,9 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 config, data={**config.data, "device_keys": [self.key, peer_key]}
             )
             async with self.flow_environment():
-                for disabled, reason in ((False, "verification_failed"), (True, "reauth_successful")):
+                for disabled, reason in ((False, "reauth_partial"), (True, "reauth_successful")):
+                    flow = self.flow(config)
+                    await flow.async_step_reauth_confirm({})
                     first = self.vault.record(self.key)
                     if disabled:
                         first["phase"] = "active"
@@ -476,8 +488,6 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         first["phase"] = "needs_credentials"
                     await self.vault.put(self.key, first)
-                    flow = self.flow(config)
-                    flow._selected_keys = {self.target["accessory_id"].lower(): self.key, "disposable-peer": peer_key}
                     flow._task = self.hass.loop.create_future()
                     flow._task.set_result([peer_key])
                     result = await flow.async_step_finish()

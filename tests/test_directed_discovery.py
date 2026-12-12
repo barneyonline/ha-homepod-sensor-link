@@ -260,7 +260,8 @@ class DirectedFlowTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(source=source):
                 flow = self.flow(source, entry)
                 flow._selected = selected
-                flow._force_validate = source == "reauth"
+                if source == "reauth":
+                    flow._action = config_flow.CredentialAction.REAUTH
                 async with self.flow_environment():
                     await flow._access()
                     with patch.object(flow, "_begin", AsyncMock(return_value={"step_id": "verify"})):

@@ -14,7 +14,7 @@ from custom_components.homepod_sensor_link import config_flow, onboarding, senso
 from custom_components.homepod_sensor_link.backend import HomeKitBackend, check_current
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets, validate_target
 from custom_components.homepod_sensor_link.engine import DeviceState, SafetyFailure
-from custom_components.homepod_sensor_link.provisioning import prepare
+from custom_components.homepod_sensor_link.provisioning import CredentialAction, prepare
 from custom_components.homepod_sensor_link.vault import Vault
 import test_onboarding_v2 as fixtures
 import test_flow_lifecycle as lifecycle
@@ -157,7 +157,7 @@ class ControllerIsolationTests(unittest.IsolatedAsyncioTestCase):
                 (await flow.async_step_transition({"devices": [key]}))["errors"], {"base": "confirm_transition"}
             )
             self.assertEqual(self.vault.record(key)["phase"], "transition_required")
-            self.assertFalse(flow._transition_confirmed)
+            self.assertIs(flow._action, CredentialAction.SETUP)
             self.assertEqual(
                 (await flow.async_step_transition({"devices": [key], "confirm": True}))["step_id"], "credentials"
             )
@@ -215,7 +215,14 @@ class ControllerIsolationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.hass.config_entries, "async_get_entry", side_effect=AssertionError("foreign lookup")),
         ):
             keys = await prepare(
-                self.hass, self.vault, self.backend, [identifier], [], imported, discovered, transition_confirmed=True
+                self.hass,
+                self.vault,
+                self.backend,
+                [identifier],
+                [],
+                imported,
+                discovered,
+                action=CredentialAction.TRANSITION,
             )
         target = self.vault.record(key)["target"]
         self.assertEqual(keys, [key])

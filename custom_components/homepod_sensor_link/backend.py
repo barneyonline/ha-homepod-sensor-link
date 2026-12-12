@@ -26,6 +26,7 @@ from aiohomekit.exceptions import (
     UnpairedError,
 )
 from aiohomekit.zeroconf import HAP_TYPE_TCP, HomeKitService
+from aiohomekit.uuid import normalize_uuid
 from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -34,6 +35,7 @@ from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, canoni
 
 # aiohomekit reports a List Pairings permission denial as UnpairedError.
 ListPairingsPermissionDenied = UnpairedError
+_SENSOR_TYPES = {normalize_uuid("10"): "humidity", normalize_uuid("11"): "temperature"}
 
 
 class AccessoryIdMismatch(SafetyFailure):
@@ -98,15 +100,24 @@ class HomeKitBackend:
                 raise
 
     async def endpoint(self, target: Target, *, require_discovery: bool = False) -> Data:
+        identifier = target["accessory_id"].lower()
         try:
-            discovery = await self.controller.async_find(target["accessory_id"], timeout=2)
+            discovery = await self.controller.async_find(identifier, timeout=2)
         except AccessoryNotFoundError:
             discovery = None
+        finally:
+            # aiohomekit 4.0.1 retains timed-out and cancelled futures until
+            # rediscovery. Preserve any concurrent lookup for the same ID.
+            waiters = getattr(self.controller, "_waiters", None)
+            if isinstance(waiters, dict) and isinstance(pending := waiters.get(identifier), list):
+                pending[:] = [waiter for waiter in pending if not waiter.done()]
+                if not pending:
+                    del waiters[identifier]
         if discovery is not None:
             info = AsyncServiceInfo(HAP_TYPE_TCP, f"{discovery.description.name}.{HAP_TYPE_TCP}")
             if await info.async_request(self.zeroconf.zeroconf, 3000):
                 description = HomeKitService.from_service_info(info)
-                if description.id.lower() != target["accessory_id"].lower():
+                if description.id.lower() != identifier:
                     raise SafetyFailure("advertised_identity_changed")
                 return self._endpoint(description.addresses, description.port)
         if require_discovery:
@@ -222,10 +233,10 @@ class HomeKitBackend:
             for accessory in accessories:
                 for service in accessory["services"]:
                     for item in service["characteristics"]:
-                        kind = item["type"].split("-")[0].lstrip("0").upper()
-                        if kind in ("10", "11") and "pr" in item.get("perms", []):
+                        kind = _SENSOR_TYPES.get(normalize_uuid(item["type"]))
+                        if kind is not None and "pr" in item.get("perms", []):
                             characteristics[(accessory["aid"], item["iid"])] = kind
-            if set(characteristics.values()) != {"10", "11"}:
+            if set(characteristics.values()) != {"humidity", "temperature"}:
                 raise SafetyFailure("sensor_layout_changed")
             values = await pairing.get_characteristics(characteristics)
             if any(
@@ -238,10 +249,7 @@ class HomeKitBackend:
                 raise OSError("sensor_read_failed")
             if len(characteristics) != 2:
                 raise SafetyFailure("ambiguous_sensor_layout")
-            readings = {
-                "humidity" if kind == "10" else "temperature": values[key]["value"]
-                for key, kind in characteristics.items()
-            }
+            readings = {kind: values[key]["value"] for key, kind in characteristics.items()}
         if not source and target.get("expected_pairings"):
             result = await self.inspect_recovery(target)
             if not result["ha_identity_present"]:

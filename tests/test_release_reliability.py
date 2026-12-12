@@ -80,20 +80,20 @@ class RemovalReliabilityTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.stop()
 
-    async def test_cancelled_removal_after_durable_commit_remains_retryable(self):
+    async def test_cancelled_removal_after_durable_commit_finishes_inventory_cleanup(self):
         config, runtime = await self.make_runtime()
         remove = self.vault.remove
 
-        async def interrupted_remove(key):
-            await remove(key)
+        async def interrupted_remove(key, **kwargs):
+            await remove(key, **kwargs)
             raise asyncio.CancelledError
 
         try:
             with patch.object(self.vault, "remove", interrupted_remove):
                 with self.assertRaises(asyncio.CancelledError):
                     await runtime.remove_device(self.key)
-            self.assertIn(self.key, runtime.records)
-            self.assertIn(self.key, config.data["device_keys"])
+            self.assertNotIn(self.key, runtime.records)
+            self.assertNotIn(self.key, config.data["device_keys"])
             self.assertNotIn(self.key, self.vault.records())
             await runtime.remove_device(self.key)
             self.assertNotIn(self.key, runtime.records)

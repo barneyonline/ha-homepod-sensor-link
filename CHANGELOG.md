@@ -14,7 +14,13 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- Keep paused and unfinished HomePods from starting pairing changes during reauthentication or automatic recovery. Resume and automatic recovery now share the same hourly and daily limits.
+- Preserve working sensors when administrator verification fails, select the pinned administrator regardless of export order, and report failed recovery changes accurately.
+- Finish interrupted device removals without blocking other HomePods on restart. Allow reachable devices to complete setup when an existing HomePod is offline.
+- Keep recovery settings consistent after a failed save. Explain when an outstanding pairing check must finish before disabling recovery.
+- Mark stale readings unavailable even when polling stalls, and recognise only standard HomeKit temperature and humidity characteristics.
+- Prompt for reauthentication on administrator permission denial, update diagnostics after manual checks, clear obsolete alerts and exclude expired attempts from the daily count.
+- Release completed discovery requests when a HomePod remains offline.
 
 ### 🔧 Improvements
 

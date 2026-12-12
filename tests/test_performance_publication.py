@@ -344,8 +344,8 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
             return {"temperature": 21, "humidity": 45}
 
-        async def inspect_then_signal(key):
-            result = await inspect(key)
+        async def inspect_then_signal(key, *, resume=False):
+            result = await inspect(key, resume=resume)
             if key == self.key and after_inspection is not None:
                 after_inspection(runtime)
             return result

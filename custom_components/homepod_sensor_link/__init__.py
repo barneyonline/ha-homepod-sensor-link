@@ -36,7 +36,8 @@ from .coordinator import (
     HomePodConfigEntry,
     conflicting_recovery,
     validate_state_location as validate_state_location,
-    remove_owned_registry,
+    delete_credentials,
+    forget_devices,
     clear_device_issues,
 )
 
@@ -220,6 +221,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         vault = await get_vault(hass)
         records = vault.records()
         keys = entry.data["device_keys"]
+        removed = {key for key in keys if vault.removal_committed(key, entry.entry_id)}
+        if removed:
+            forget_devices(hass, entry, removed)
+            keys = entry.data["device_keys"]
         if len(keys) != len(set(keys)) or any(key not in records for key in keys):
             raise SafetyFailure("configured_inventory_changed")
         targets = [records[key]["target"] for key in keys]
@@ -435,15 +440,8 @@ async def async_remove_config_entry_device(
         if OWNER in hass.data:
             return False
         vault = await get_vault(hass)
-        await vault.remove(keys[0])
-        hass.config_entries.async_update_entry(
-            entry,
-            data={
-                "device_keys": [k for k in entry.data["device_keys"] if k != keys[0]],
-                "pins": {k: v for k, v in entry.data.get("pins", {}).items() if k != keys[0]},
-                "admin_pins": {k: v for k, v in entry.data.get("admin_pins", {}).items() if k != keys[0]},
-            },
-        )
-        remove_owned_registry(hass, entry.entry_id, keys[0])
-        clear_device_issues(hass, keys[0])
+        deferred_error = await delete_credentials(vault, keys[0], entry.entry_id)
+        forget_devices(hass, entry, {keys[0]})
+        if deferred_error is not None:
+            raise deferred_error
     return True
