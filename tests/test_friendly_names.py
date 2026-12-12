@@ -14,7 +14,7 @@ from homeassistant.helpers.entity_platform import EntityPlatform
 from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceInfo
 
-from custom_components.homepod_sensor_link import names, onboarding
+from custom_components.homepod_sensor_link import names, onboarding, vault
 from custom_components.homepod_sensor_link.credentials import DOMAIN
 from custom_components.homepod_sensor_link.sensor import Measurement
 from test_boundary_failures import native_config
@@ -42,6 +42,30 @@ def wire_info(kind, label, address="192.0.2.1", identifier="one", model="HomePod
 
 def fresh_services():
     return [wire_info(onboarding.HAP_TYPE, "HomePodSensor disposable")], [wire_info(names.AIRPLAY_TYPE, "Test Room")]
+
+
+class StalledBrowser:
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.closing = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+
+    async def wait_started(self):
+        await asyncio.wait_for(self.started.wait(), 2)
+
+    async def browse(self, _hass):
+        self.started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await self.async_cancel()
+
+    async def async_cancel(self):
+        self.closing.set()
+        await self.release.wait()
+        self.closed.set()
 
 
 class MatchingTests(unittest.TestCase):
@@ -155,6 +179,77 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await names.discover_airplay(self.hass)
         browser.async_cancel.assert_awaited_once()
 
+    async def test_failed_hap_browse_drains_airplay_before_returning(self):
+        browser = StalledBrowser()
+
+        async def fail(_hass, _hosts):
+            await browser.wait_started()
+            raise OSError("synthetic browse failure")
+
+        with (
+            patch.object(onboarding, "_discover_candidates", fail),
+            patch.object(onboarding, "discover_airplay", browser.browse),
+            self.assertRaisesRegex(OSError, "synthetic browse failure"),
+        ):
+            await onboarding.discover_devices(self.hass)
+        self.assertTrue(browser.closed.is_set())
+
+    async def test_cancellation_during_normal_browser_close_waits_for_listener_removal(self):
+        for module, browse in ((onboarding, onboarding._discover_candidates), (names, names.discover_airplay)):
+            with self.subTest(module=module.__name__):
+                browser = StalledBrowser()
+                browser.release.clear()
+                with (
+                    patch.object(
+                        module.zeroconf, "async_get_async_instance", AsyncMock(return_value=SimpleNamespace(zeroconf=0))
+                    ),
+                    patch.object(module, "AsyncServiceBrowser", return_value=browser),
+                    patch.object(module, "DISCOVERY_WINDOW", 0),
+                ):
+                    await self.assert_close_survives_cancellation(browser, asyncio.create_task(browse(self.hass)))
+
+    async def assert_close_survives_cancellation(self, browser, task):
+        try:
+            await asyncio.wait_for(browser.closing.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        finally:
+            browser.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertTrue(browser.closed.is_set())
+
+    async def test_repeated_parent_cancellation_waits_for_browser_cleanup(self):
+        browser = StalledBrowser()
+        browser.release.clear()
+        with (
+            patch.object(onboarding, "_discover_candidates", self.wait_for_cancel),
+            patch.object(onboarding, "discover_airplay", browser.browse),
+        ):
+            task = asyncio.create_task(onboarding.discover_devices(self.hass))
+            await browser.wait_started()
+            task.cancel()
+            await self.assert_close_survives_cancellation(browser, task)
+
+    @staticmethod
+    async def wait_for_cancel(*args):
+        await asyncio.Future()
+
+    async def test_cancelled_confirmation_drains_other_service(self):
+        browser = StalledBrowser()
+
+        async def discover(hosts, kind=onboarding.HAP_TYPE, *, collect_all):
+            if kind == names.AIRPLAY_TYPE:
+                await browser.wait_started()
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            return await browser.browse(hosts)
+
+        with patch.object(names, "discover_hosts", discover), self.assertRaises(asyncio.CancelledError):
+            await names.confirmed_names({"one": {"192.0.2.1"}}, [], accessories={"one"})
+        self.assertTrue(browser.closed.is_set())
+
     async def test_discovery_uses_fresh_addresses_without_native_adoption(self):
         native = native_config({"AccessoryPairingID": "one", "AccessoryIP": "192.0.2.99"})
         self.hass.config_entries._entries[native.entry_id] = native
@@ -194,7 +289,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=[airplay_candidate("Test Room", "192.0.2.1")]),
             ),
             patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])),
-            patch.object(self.vault, "rename", AsyncMock()) as save,
+            patch.object(self.vault, "rename_many", AsyncMock()) as save,
         ):
             await onboarding.refresh_names(self.hass, records, self.vault)
         save.assert_not_awaited()
@@ -271,8 +366,12 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         address = "192.0.2.1"
         candidates = {"one": {address}}
         hap, airplay = fresh_services()
-        with patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])) as discover:
+        with (
+            patch.object(names, "discover_hosts", AsyncMock(side_effect=[hap, airplay])) as discover,
+            patch.object(names, "friendly_names", wraps=names.friendly_names) as match,
+        ):
             self.assertEqual(await names.confirmed_names(candidates, [], accessories={"one"}), {"one": "Test Room"})
+            self.assertEqual(match.call_count, 2)  # Fresh evidence and combined ambiguity check.
         self.assertEqual(discover.await_args_list[1].args, ([address], names.AIRPLAY_TYPE))
 
         ambiguous = [airplay_candidate(name, address) for name in ("Test Room", "Other Test Room")]
@@ -319,7 +418,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await onboarding.refresh_names(self.hass, records, self.vault, entry_id=entry_id)
         self.assertEqual(records[self.key]["name"], "Test Room")
         self.assertEqual(self.vault.record(self.key)["name"], "Test Room")
-        with patch.object(self.vault, "rename", AsyncMock()) as save:
+        with patch.object(self.vault, "rename_many", AsyncMock()) as save:
             for result in (discovered, {identifier: {"name": "HomePodSensor disposable"}}, {}):
                 with patch.object(onboarding, "discover_devices", AsyncMock(return_value=result)):
                     await onboarding.refresh_names(self.hass, records, self.vault)
@@ -379,6 +478,49 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await platform.async_reset()
             await runtime.stop()
+
+    async def test_refresh_commits_all_names_once_without_copying_credentials(self):
+        for count in (1, 16, 64):
+            with self.subTest(devices=count):
+                records = {
+                    str(i): {**self.record, "target": {**self.target, "accessory_id": f"test-{i}", "entry_id": str(i)}}
+                    for i in range(count)
+                }
+                self.vault.data["records"] = deepcopy(records)
+                targets = {key: record["target"] for key, record in self.vault.data["records"].items()}
+                discovered = {f"test-{i}": {"friendly_name": f"Room {i}"} for i in range(count)}
+                with (
+                    patch.object(vault, "_write", wraps=vault._write) as write,
+                    patch.object(vault.os, "fsync", wraps=vault.os.fsync) as fsync,
+                ):
+                    await onboarding.refresh_names(self.hass, records, self.vault, discovered=discovered)
+                    await onboarding.refresh_names(self.hass, records, self.vault, discovered=discovered)
+                    write.assert_called_once()
+                    self.assertEqual(fsync.call_count, 2)
+                restored = await vault.Vault(self.hass).load()
+                self.assertEqual(restored.records(), records)
+                for key, target in targets.items():
+                    self.assertIs(self.vault.data["records"][key]["target"], target)
+                    self.assertEqual(records[key]["name"], f"Room {key}")
+
+    async def test_stale_runtime_name_syncs_without_rewriting_current_vault(self):
+        await self.vault.put(self.key, self.record)
+        records = self.vault.records()
+        await self.vault.rename_many({self.key: "Test Room"})
+        discovered = {self.target["accessory_id"]: {"friendly_name": "Test Room"}}
+        with patch.object(self.vault, "_commit") as commit:
+            await onboarding.refresh_names(self.hass, records, self.vault, discovered=discovered)
+            commit.assert_not_awaited()
+        self.assertEqual(records[self.key]["name"], "Test Room")
+
+    async def test_failed_name_commit_preserves_runtime_and_vault(self):
+        await self.vault.put(self.key, self.record)
+        records = self.vault.records()
+        discovered = {self.target["accessory_id"]: {"friendly_name": "Test Room"}}
+        with patch.object(self.vault, "_commit", side_effect=OSError()), self.assertRaises(OSError):
+            await onboarding.refresh_names(self.hass, records, self.vault, discovered=discovered)
+        self.assertEqual(records[self.key], self.record)
+        self.assertEqual(self.vault.record(self.key), self.record)
 
     async def test_refresh_merges_only_names_and_cannot_recreate_removed_journal_records(self):
         for removed in (False, True):

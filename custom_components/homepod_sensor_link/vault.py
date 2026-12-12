@@ -365,15 +365,19 @@ class Vault:
             await self._commit(data)
             self._unsaved_blocks.pop(key, None)
 
-    async def rename(self, key: str, name: str) -> bool:
-        """Merge optional metadata without replacing newer credential/policy state."""
+    async def rename_many(self, names: dict[str, str]) -> dict[str, str]:
+        """Merge names into current records in one durable metadata update."""
         async with self._exclusive_write():
-            if self._preparing or key not in self.data["records"]:
-                return False
-            data = deepcopy(self.data)
-            data["records"][key]["name"] = name
-            await self._commit(data)
-            return True
+            if self._preparing:
+                return {}
+            records = self.data["records"]
+            applied = {key: name for key, name in names.items() if key in records}
+            changes = {
+                key: {**records[key], "name": name} for key, name in applied.items() if records[key].get("name") != name
+            }
+            if changes:
+                await self._commit({**self.data, "records": {**records, **changes}})
+            return applied
 
     async def save_states(self, states: Snapshot) -> None:
         async with self._exclusive_write():
