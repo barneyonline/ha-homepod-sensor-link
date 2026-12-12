@@ -350,12 +350,12 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 progress = await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
                 try:
                     await asyncio.wait_for(verifying.wait(), 1)
-                    self.assertFalse(await self.vault.rename(self.key, "Verified Test Room"))
+                    self.assertFalse(await self.vault.rename_many({self.key: "Verified Test Room"}))
                 finally:
                     resume.set()
                     result = await self.finish_flow(flow, progress)
                 self.assertEqual(result["reason"], "reauth_successful")
-                self.assertTrue(await self.vault.rename(self.key, "Verified Test Room"))
+                self.assertTrue(await self.vault.rename_many({self.key: "Verified Test Room"}))
         finally:
             await runtime.stop()
 

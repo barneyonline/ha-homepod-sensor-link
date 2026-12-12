@@ -1221,8 +1221,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         config, peer = await self.prepare_mixed_entry()
         peer_key = peer["entry_id"]
         generic_name = "HomePodSensor 123456 AB12"
-        await self.vault.rename(self.key, generic_name)
-        await self.vault.rename(peer_key, "HomePodSensor Studio")
+        await self.vault.rename_many({self.key: generic_name, peer_key: "HomePodSensor Studio"})
         registry = dr.async_get(self.hass)
         device = registry.async_get_or_create(
             config_entry_id=config.entry_id, identifiers={(DOMAIN, self.key)}, name=generic_name

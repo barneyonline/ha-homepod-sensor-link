@@ -24,7 +24,7 @@ from .credentials import DOMAIN
 from .backend import HomeKitBackend
 from .names import discover_airplay, confirmed_names
 from .vault import Vault
-from .resolution import resolve_all
+from .resolution import close_browser, gather_pair, resolve_all
 
 DISCOVERY_WINDOW = 5
 DISCOVERY_RESOLVE_TIMEOUT = 3000
@@ -65,12 +65,12 @@ async def _discover_candidates(
     browser = AsyncServiceBrowser(zc.zeroconf, HAP_TYPE, handlers=[changed])
     try:
         if hosts:
-            _, directed = await asyncio.gather(asyncio.sleep(DISCOVERY_WINDOW), discover_hosts(hosts))
+            _, directed = await gather_pair(asyncio.sleep(DISCOVERY_WINDOW), discover_hosts(hosts))
         else:
             directed = []
             await asyncio.sleep(DISCOVERY_WINDOW)
     finally:
-        await browser.async_cancel()
+        await close_browser(browser)
 
     async def resolve(name: str, info: AsyncServiceInfo | None = None) -> tuple[str, Data] | None:
         try:
@@ -110,7 +110,7 @@ async def discover_devices(
     """Only public candidate metadata; pins always come from trusted records."""
     # Browser results may come from HA's cache. Confirm proposed associations
     # from fresh wire replies before using addresses to change a device name.
-    (found, candidates), services = await asyncio.gather(_discover_candidates(hass, hosts), discover_airplay(hass))
+    (found, candidates), services = await gather_pair(_discover_candidates(hass, hosts), discover_airplay(hass))
     names = await confirmed_names(candidates, services, accessories=name_accessories, hint_hosts=hosts or ())
     for identifier, name in names.items():
         found.setdefault(identifier, {}).update(name=name, friendly_name=name)
@@ -131,12 +131,18 @@ async def refresh_names(
             discovered = await discover_devices(hass)
         except Exception:
             return
+    changes = {}
     for key, record in records.items():
         name = discovered.get(record["target"]["accessory_id"].lower(), {}).get("friendly_name")
-        if name and name != record.get("name") and await vault.rename(key, name):
-            record["name"] = name
-            if entry_id is not None:
-                registry = dr.async_get(hass)
-                device = registry.async_get_device_by_identifier((DOMAIN, key), entry_id)
-                if device is not None:
-                    registry.async_update_device(device.id, name=name)
+        if name and name != record.get("name"):
+            changes[key] = name
+    if not changes:
+        return
+    applied = await vault.rename_many(changes)
+    for key, name in applied.items():
+        records[key]["name"] = name
+        if entry_id is not None:
+            registry = dr.async_get(hass)
+            device = registry.async_get_device_by_identifier((DOMAIN, key), entry_id)
+            if device is not None:
+                registry.async_update_device(device.id, name=name)

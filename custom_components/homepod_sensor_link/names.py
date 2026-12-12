@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
-import sys
 from typing import TypedDict
 
 from aiohomekit.zeroconf import HomeKitService
@@ -14,7 +13,7 @@ from zeroconf import BadTypeInNameException, IPVersion, ServiceStateChange, Zero
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
 
 from .directed_discovery import canonical_service_name, discover_hosts, dns_name_key
-from .resolution import resolve_all
+from .resolution import close_browser, gather_pair, resolve_all
 
 AIRPLAY_TYPE = "_airplay._tcp.local."
 DISCOVERY_WINDOW = 5
@@ -67,13 +66,7 @@ async def discover_airplay(hass: HomeAssistant) -> list[AirPlayService]:
 
             return [result for result in await resolve_all(names, resolve) if result is not None]
         finally:
-            primary = sys.exception()
-            try:
-                await browser.async_cancel()
-            except Exception:
-                if primary is not None:
-                    raise primary from None
-                raise
+            await close_browser(browser)
 
     try:
         return await browse()
@@ -103,13 +96,12 @@ async def confirmed_names(
     hint_hosts: Collection[str] = (),
 ) -> dict[str, str]:
     """Confirm cached matches using fresh replies on temporary unicast sockets."""
-    proposed = friendly_names(candidates, services)
-    requested = proposed.keys() if accessories is None else accessories
+    requested = friendly_names(candidates, services).keys() if accessories is None else accessories
     if not requested:
         return {}
     # Named peers can also make a fresh address association ambiguous.
     hosts = sorted(set(hint_hosts).union(*candidates.values()))
-    hap_infos, airplay_infos = await asyncio.gather(
+    hap_infos, airplay_infos = await gather_pair(
         discover_hosts(hosts, collect_all=True), discover_hosts(hosts, AIRPLAY_TYPE, collect_all=True)
     )
     fresh: dict[str, set[str]] = {}
