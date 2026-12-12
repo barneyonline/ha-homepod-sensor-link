@@ -1,6 +1,7 @@
 """Owned temperature/humidity entities and per-device diagnostic health."""
 
 from __future__ import annotations
+import asyncio
 from typing import cast
 from .models import Data, Target
 from homeassistant.core import HomeAssistant, callback
@@ -75,6 +76,17 @@ class Measurement(DeviceSensor):
         return sample[1][self.kind] if sample else None
 
     async def async_added_to_hass(self) -> None:
+        # Only the missing measurement waits. HA can publish ready siblings
+        # immediately while the remaining preflight probes finish.
+        if self.runtime.setup_pending and self.key not in self.runtime.readings:
+            ready = asyncio.Event()
+            unsubscribe = self.runtime.listen_measurements(self.key, ready.set)
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+            finally:
+                unsubscribe()
         await super().async_added_to_hass()
         self.runtime.entities.setdefault(self.key, {})[self.kind] = self.entity_id
         self.async_on_remove(self.runtime.listen_measurements(self.key, self.async_write_ha_state))

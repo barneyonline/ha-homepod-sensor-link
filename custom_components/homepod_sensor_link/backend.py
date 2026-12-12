@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from typing import cast
-from .models import Data, Target, Readings, PairingRow
+from .models import ReadStage, ReadRoute, Data, Target, Readings, PairingRow
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from aiohomekit.controller.ip import IpController
 from zeroconf.asyncio import AsyncZeroconf
 
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 import ipaddress
 import math
 import sys
@@ -32,6 +33,25 @@ from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, PairingFingerprint, canonical
+
+
+# Each concurrent read owns its trace. Never include an endpoint or payload.
+INITIAL_STAGE: ReadStage = "connection"
+INITIAL_ROUTE: ReadRoute = "saved"
+read_stage: ContextVar[ReadStage] = ContextVar("read_stage", default=INITIAL_STAGE)
+read_route: ContextVar[ReadRoute] = ContextVar("read_route", default=INITIAL_ROUTE)
+
+
+@contextmanager
+def trace_read() -> Iterator[None]:
+    """Isolate route and stage from sibling and earlier reads."""
+    stage = read_stage.set(INITIAL_STAGE)
+    route = read_route.set(INITIAL_ROUTE)
+    try:
+        yield
+    finally:
+        read_stage.reset(stage)
+        read_route.reset(route)
 
 
 # aiohomekit reports a List Pairings permission denial as UnpairedError.
@@ -138,6 +158,7 @@ class HomeKitBackend:
                 return self._endpoint(description.addresses, description.port)
         if require_discovery:
             raise OSError("endpoint_unavailable")
+        read_route.set("saved_fallback")
         # Only the integration's own saved endpoint is a fallback. Authentication
         # still verifies the accessory's pinned identity before any pairing write.
         data = check_current(target)
@@ -182,7 +203,10 @@ class HomeKitBackend:
                     # operation (which may already have added a pairing).
                     yield pairing
                     return
+        read_stage.set("discovery")
+        read_route.set("discovery")
         endpoint = await self.endpoint(target, require_discovery=require_discovery)
+        read_stage.set("connection")
         async with self._session(target, source, endpoint, 10) as pairing:
             # Remember an authenticated move for subsequent fresh sessions.
             target["pairing"].update(endpoint)
@@ -244,6 +268,7 @@ class HomeKitBackend:
 
     async def read_ha(self, target: Target, source: bool = False) -> Readings:
         async with self.session(target, source=source) as pairing:
+            read_stage.set("sensor_inventory")
             accessories = await pairing.list_accessories_and_characteristics()
             characteristics = {}
             for accessory in accessories:
@@ -254,6 +279,7 @@ class HomeKitBackend:
                             characteristics[(accessory["aid"], item["iid"])] = kind
             if set(characteristics.values()) != {"humidity", "temperature"}:
                 raise SafetyFailure("sensor_layout_changed")
+            read_stage.set("sensor_read")
             values = await pairing.get_characteristics(characteristics)
             if any(
                 k not in values
@@ -266,11 +292,19 @@ class HomeKitBackend:
             if len(characteristics) != 2:
                 raise SafetyFailure("ambiguous_sensor_layout")
             readings = {kind: values[key]["value"] for key, kind in characteristics.items()}
+            read_stage.set("cleanup")
         if not source and target.get("expected_pairings"):
+            # Preserve the failing session's route. Restore the sensor route
+            # only if the separate administrator check and checkpoint succeed.
+            route = read_route.get()
+            read_route.set(INITIAL_ROUTE)
+            read_stage.set("preservation")
             result = await self.inspect_recovery(target)
+            read_stage.set("preservation")
             if not result["ha_identity_present"]:
                 raise OSError("pairing_preservation_pending")
             await self.clear_expected(target)
+            read_route.set(route)
         return readings
 
     async def restore_missing(self, target: Target) -> bool:
@@ -303,6 +337,7 @@ class HomeKitBackend:
     async def inspect_recovery(self, target: Target) -> Data:
         """Read-only commissioning check; return counts/booleans, never keys."""
         async with self.session(target, source=True) as pairing:
+            read_stage.set("preservation")
             rows = await _list_pairings(pairing)
             _, present = self._validate_pairings(target, rows)
             return {

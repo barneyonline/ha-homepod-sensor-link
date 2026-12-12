@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from custom_components.homepod_sensor_link.backend import HomeKitBackend
+from custom_components.homepod_sensor_link.backend import HomeKitBackend, trace_read, read_stage, read_route
 from custom_components.homepod_sensor_link.engine import (
     SafetyFailure,
     RecoveryPaused,
@@ -90,6 +90,29 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.backend.read_ha(self.target, source=True))["temperature"], 20)
         self.backend.inspect_recovery.assert_not_called()
         self.pairing.add_pairing.assert_not_called()
+
+    async def test_preservation_failure_reports_its_own_route_and_success_restores_sensor_route(self):
+        self.pairing.list_accessories_and_characteristics.return_value = self.layout()
+        self.pairing.get_characteristics.return_value = {(1, 2): {"value": 40}, (1, 3): {"value": 20}}
+        self.target["expected_pairings"] = self.pairing_rows()
+
+        async def inspect(target):
+            read_stage.set("discovery")
+            read_route.set("discovery")
+            if failing:
+                raise TimeoutError()
+            return {"ha_identity_present": True}
+
+        self.backend.inspect_recovery = inspect
+        with trace_read():
+            failing = True
+            with self.assertRaises(TimeoutError):
+                await self.backend.read_ha(self.target)
+            self.assertEqual((read_stage.get(), read_route.get()), ("discovery", "discovery"))
+        with trace_read():
+            failing = False
+            await self.backend.read_ha(self.target)
+            self.assertEqual(read_route.get(), "saved")
 
     async def test_failed_pairing_checkpoint_keeps_previous_proof(self):
         self.backend.after_write = AsyncMock(side_effect=OSError)

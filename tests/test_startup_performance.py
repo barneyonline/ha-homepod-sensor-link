@@ -66,6 +66,265 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         await sensor.async_setup_entry(self.hass, config, entities.extend)
         await platform.async_add_entities(entities)
 
+    async def test_ready_measurements_publish_while_peer_waits_for_first_sample(self):
+        self.enable_native_sensor_platform()
+        config, peer = await self.prepare_mixed_entry()
+        release = asyncio.Event()
+        ready = asyncio.Event()
+        first_states = []
+
+        async def read(target):
+            if target["entry_id"] == peer["entry_id"]:
+                await release.wait()
+            return {"temperature": 21, "humidity": 45}
+
+        async def observe(event):
+            state = event.data["new_state"]
+            if state and state.attributes.get("device_class") in ("temperature", "humidity"):
+                first_states.append(state.state)
+                if len(first_states) == 2:
+                    ready.set()
+
+        self.backend.read_ha.side_effect = read
+        with self.native_network_boundary():
+            unsubscribe = self.hass.bus.async_listen("state_changed", observe)
+            setup = asyncio.create_task(self.hass.config_entries.async_setup(config.entry_id))
+            try:
+                await asyncio.wait_for(ready.wait(), 2)
+                release.set()
+                self.assertTrue(await setup)
+                await config.runtime_data.verify_publication(self.target)
+                await config.runtime_data.verify_publication(peer)
+                self.assertNotIn("unavailable", first_states)
+            finally:
+                release.set()
+                unsubscribe()
+                if config.state is ConfigEntryState.LOADED:
+                    await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_all_offline_failure_survives_setup_retry(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = type("invalid name", (OSError,), {})()
+        with self.assertRaises(ConfigEntryNotReady):
+            await runtime.preflight()
+        stored = (await runtime.store.async_load())[self.key]
+        restored = runtime_module.DeviceState.restore(stored)
+        self.assertEqual(restored.last_read_failure["type"], "Exception")
+        self.assertEqual((restored.reads, restored.failures, restored.consecutive_failures), (1, 1, 1))
+        runtime.engine.states[self.key] = restored
+        with patch.object(runtime_module, "sleep", AsyncMock()):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+        self.assertEqual(restored.last_error_type, "Exception")
+        self.assertNotIn("invalid name", json.dumps(runtime.public_snapshot()))
+        restored = runtime_module.DeviceState.restore((await runtime.store.async_load())[self.key])
+        first = restored.startup_since
+        restored.begin_startup(first + 60)
+        restored.record_success(first + 61, 25, "saved")
+        restored.publication_verified(first + 62)
+        recovered = runtime_module.DeviceState.restore(restored.public())
+        self.assertEqual((recovered.reads, recovered.failures, recovered.consecutive_failures), (5, 4, 0))
+        self.assertEqual((recovered.last_success_ms, recovered.last_success_route), (25, "saved"))
+        self.assertEqual((recovered.first_read_ms, recovered.first_verified_ms), (61000, 62000))
+        for invalid in (
+            {"last_read_failure": {"payload": "private"}},
+            {"last_success_route": "private"},
+            {"first_read_ms": -1},
+            {"reads": 0},
+        ):
+            with self.assertRaises(SafetyFailure):
+                runtime_module.DeviceState.restore({**stored, **invalid})
+
+    async def test_startup_retries_only_unreachable_peer_and_keeps_sanitised_failure(self):
+        self.enable_native_sensor_platform()
+        config, peer = await self.prepare_mixed_entry()
+        attempts = []
+
+        async def read(target):
+            if target["entry_id"] == peer["entry_id"]:
+                attempts.append(True)
+                if len(attempts) < 4:
+                    runtime_module.read_stage.set("sensor_read")
+                    runtime_module.read_route.set("discovery")
+                    raise TimeoutError("private test payload")
+            return {"temperature": 21, "humidity": 45}
+
+        self.backend.read_ha.side_effect = read
+        with self.native_network_boundary(), patch.object(runtime_module, "sleep", AsyncMock()):
+            self.assertTrue(await self.hass.config_entries.async_setup(config.entry_id))
+            runtime = config.runtime_data
+            try:
+                await runtime.startup_refresh()
+                await asyncio.wait_for(runtime.retry_task, 2)
+                await runtime.verify_publication(peer)
+                self.assertEqual(self.backend.read_ha.await_count, 5)
+                state = runtime.coordinator.data[peer["entry_id"]]
+                self.assertEqual(state["status"], "healthy")
+                self.assertIsNone(state["last_error_type"])
+                self.assertEqual((state["reads"], state["failures"], state["consecutive_failures"]), (4, 3, 0))
+                self.assertGreaterEqual(state["first_read_ms"], state["last_success_ms"])
+                self.assertGreaterEqual(state["first_verified_ms"], state["first_read_ms"])
+                self.assertEqual(state["last_success_route"], "saved")
+                self.assertEqual(state["last_read_failure"]["type"], "TimeoutError")
+                self.assertEqual(state["last_read_failure"]["stage"], "sensor_read")
+                self.assertEqual(state["last_read_failure"]["route"], "discovery")
+                public = json.dumps(runtime.public_snapshot())
+                self.assertIn("TimeoutError", public)
+                self.assertNotIn("private test payload", public)
+                self.backend.restore_missing.assert_not_awaited()
+            finally:
+                await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_read_retries_preserve_repair_budgets_and_stop_after_expiry(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        state = runtime.engine.states[self.key]
+        self.backend.read_ha.side_effect = OSError()
+        runtime.publish(self.target, {"temperature": 21, "humidity": 45})
+        with patch.object(runtime_module, "sleep", AsyncMock()):
+            await runtime.update()
+            await runtime.retry_task
+            self.assertEqual(self.backend.read_ha.await_count, 4)
+            runtime.readings.clear()
+            exhausted = runtime.retry_task
+            await runtime.update()
+            self.assertIs(runtime.retry_task, exhausted)
+            self.backend.read_ha.side_effect = AuthenticationFailure()
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            self.assertEqual(state.status, "authentication_failed")
+            self.assertEqual(state.auth_failures, 0)
+            self.assertEqual(state.attempts, [])
+            state.status = "unreachable"
+            runtime.records[self.key]["target"]["recovery"] = True
+            self.backend.read_ha.side_effect = None
+            self.backend.read_ha.return_value = {"temperature": 20, "humidity": 50}
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            self.assertEqual(state.status, "publication_unavailable")
+            self.assertFalse(state.publication_pending)
+            self.assertIsNone(state.first_verified_ms)
+            self.assertEqual(state.publication_attempts, [])
+            self.backend.restore_missing.assert_not_awaited()
+
+    async def test_retry_offsets_skip_busy_or_overrun_slots_without_catching_up(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].status = "unreachable"
+        clock = 0
+        attempts = []
+
+        async def advance(delay):
+            nonlocal clock
+            clock += delay
+
+        async def slow_read(target):
+            attempts.append(clock)
+            await advance(25)
+            raise TimeoutError
+
+        self.backend.read_ha.side_effect = slow_read
+        with patch.object(runtime_module, "monotonic", lambda: clock), patch.object(runtime_module, "sleep", advance):
+            async with runtime.engine.lock:
+                await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            self.assertEqual(attempts, [])
+            self.assertEqual(clock, 60)
+            clock = 0
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            self.assertEqual(attempts, [10, 60])
+            self.backend.read_ha.side_effect = TimeoutError()
+            clock = 0
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            self.assertEqual(clock, 60)
+            self.assertEqual(self.backend.read_ha.await_count, 5)
+
+    async def test_delayed_retry_task_and_late_wakeup_skip_missed_slots(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].status = "unreachable"
+        clock = 12
+        waits = []
+
+        async def wake(delay):
+            nonlocal clock
+            waits.append(delay)
+            clock += delay
+            if clock == 30:
+                clock = 59.9
+
+        self.backend.read_ha.side_effect = TimeoutError
+        with patch.object(runtime_module, "monotonic", lambda: clock), patch.object(runtime_module, "sleep", wake):
+            await runtime._retry_reads({self.key}, 0)
+        self.assertEqual(waits[0], 18)
+        self.assertAlmostEqual(waits[1], 0.1)
+        self.backend.read_ha.assert_awaited_once()
+
+    async def test_poll_finishing_after_stop_cannot_create_a_retry(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = OSError()
+        runtime.publish(self.target, {"temperature": 21, "humidity": 45})
+        with patch.object(runtime.audit, "check", side_effect=runtime.stop):
+            await runtime.update()
+        self.assertTrue(runtime.closed)
+        self.assertIsNone(runtime.retry_task)
+
+    async def test_manual_poll_replaces_sleeping_retry_with_newly_unreachable_peer(self):
+        self.enable_native_sensor_platform()
+        config, peer = await self.prepare_mixed_entry()
+        with self.native_network_boundary():
+            self.assertTrue(await self.hass.config_entries.async_setup(config.entry_id))
+            runtime = config.runtime_data
+            try:
+                await runtime.startup_refresh()
+                offline = self.key
+
+                async def read(target):
+                    if target["entry_id"] == offline:
+                        raise OSError()
+                    return {"temperature": 22, "humidity": 46}
+
+                sleeping = asyncio.Event()
+
+                async def hold_first_timer(_delay):
+                    sleeping.set()
+                    await asyncio.Event().wait()
+
+                self.backend.read_ha.side_effect = read
+                with patch.object(runtime_module, "sleep", hold_first_timer):
+                    await runtime.coordinator.async_refresh()
+                    previous = runtime.retry_task
+                    await asyncio.wait_for(sleeping.wait(), 2)
+                offline = peer["entry_id"]
+                with patch.object(runtime_module, "sleep", AsyncMock()):
+                    await runtime.coordinator.async_refresh()
+                    self.assertIsNot(runtime.retry_task, previous)
+                    await asyncio.wait_for(runtime.retry_task, 2)
+                self.assertTrue(previous.cancelled())
+                self.assertEqual(runtime.engine.states[self.key].status, "healthy")
+                self.assertEqual(runtime.engine.states[offline].consecutive_failures, 4)
+            finally:
+                await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_retry_journal_failure_raises_issue_and_stop_drains_sleep(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = OSError()
+        runtime.engine.states[self.key].status = "unreachable"
+        with (
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(runtime, "save_state", AsyncMock(side_effect=OSError())),
+            patch.object(runtime, "_report_check_failure") as report,
+        ):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+            report.assert_called_once()
+        await runtime.startup_refresh()
+        retry = runtime.retry_task
+        await runtime.startup_refresh()
+        self.assertIsNot(runtime.retry_task, retry)
+        await asyncio.sleep(0)
+        self.assertTrue(retry.cancelled())
+        await runtime.stop()
+        self.assertTrue(runtime.retry_task.cancelled())
+
     async def test_setup_and_healthy_reports_finish_before_a_stalled_preflight_peer(self):
         self.enable_native_sensor_platform()
         config, peer = await self.prepare_mixed_entry()

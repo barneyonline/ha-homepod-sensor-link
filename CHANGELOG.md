@@ -14,11 +14,12 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- Schedule read retries for unreachable active HomePods at 10, 30 and 60 seconds after the initial poll or a missed poll with fresh readings. Skip missed slots and busy checks to avoid back-to-back retries. If every HomePod is unreachable during preflight, Home Assistant retries setup. Retries verify sensor publication without initiating pairing repair or delaying the regular five-minute schedule.
+- Give sensors awaiting a first sample up to 250 ms before reporting unavailable, while ready sensors publish immediately.
 
 ### 🔧 Improvements
 
-- None
+- Include anonymous per-device read counts, timings, connection route and the most recent failure stage and exception type in downloaded diagnostics. Counters, the last successful read duration and the last failure survive reloads. Startup timings include unsuccessful setup attempts through the first verified report.
 
 ### 🔄 Other changes
 
