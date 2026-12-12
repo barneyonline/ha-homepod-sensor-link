@@ -1,5 +1,7 @@
 # Home Assistant 2026.12 beta compatibility
 
+> **Update, 12 December 2026.** Home Assistant 2026.12.0 is now the minimum supported version. The [validation matrix](../validation.json) supersedes the beta and 2026.11 recommendations below.
+
 HomePod Sensor Link 1.3.1 at `e7b2e156272a` passed the synthetic compatibility suite and loopback smoke tests on the official Home Assistant Core `2026.12.0b2` image. The review found no release blocker. The beta exposed a Repairs warning in a test fixture that creates multiple config entries on the same synthetic Home Assistant instance. A normal Home Assistant remove-and-readd probe cleared the old Repairs and produced no usage warning.
 
 Reviewed on 28 November 2026. Core `2026.12.0b2` (`78677c0`, published 26 November UTC) was the latest published 2026.12 tag. [Core beta release](https://github.com/home-assistant/core/releases/tag/2026.12.0b2) · [Core beta release notes entry point](https://github.com/home-assistant/core/releases/tag/2026.12.0b0) · [Home Assistant Contributors blog](https://contributors.home-assistant.io/blog/)

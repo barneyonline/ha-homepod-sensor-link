@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
-- None
+- HomePod Sensor Link now requires Home Assistant 2026.12.0 or newer. Upgrade Home Assistant before updating the integration.
 
 ### ✨ New features
 

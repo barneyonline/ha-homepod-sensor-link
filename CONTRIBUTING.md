@@ -12,13 +12,13 @@ Run the complete local gate before submitting changes:
 sh scripts/validate.sh
 ```
 
-The runtime matrix tests the **HA 2026.11.0** minimum and the **HA 2026.12.0b2** beta, with **aiohomekit 4.0.1** and **Python 3.14**. Docker is required. Runtime tests mount source read-only and run with networking disabled. Reports are written outside the repository. Public tooling downloads during image construction are separate from test execution. Pinned versions live in `devtools/validation.json` and the two `devtools/requirements-*.txt` files.
+The runtime matrix tests the **HA 2026.12.0** minimum, with **aiohomekit 4.0.1** and **Python 3.14**. Docker is required. Runtime tests mount source read-only and run with networking disabled. Reports are written outside the repository. Public tooling downloads during image construction are separate from test execution. Pinned versions live in `devtools/validation.json` and the two `devtools/requirements-*.txt` files.
 
 Focused commands:
 
 ```sh
 python3 scripts/check_repository.py
-python3 scripts/run_tests.py --version 2026.11.0 --output /tmp/homepod-link-tests
+python3 scripts/run_tests.py --version 2026.12.0 --output /tmp/homepod-link-tests
 python3 scripts/check_coverage.py /tmp/homepod-link-tests/coverage.json
 python3 scripts/check_public_content.py --history --require-git
 sh scripts/validate_automation.sh
@@ -51,8 +51,8 @@ The exemptions are `docs-conditions` and `docs-triggers` because no custom platf
 After building the quality image through full validation, run stricter checks with:
 
 ```sh
-docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python homepod-link-quality:2026.11.0 scripts/validate_quality_scale.py --require-complete
-docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python homepod-link-quality:2026.11.0 scripts/validate_quality_scale.py --require-release-ready
+docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python homepod-link-quality:2026.12.0 scripts/validate_quality_scale.py --require-complete
+docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python homepod-link-quality:2026.12.0 scripts/validate_quality_scale.py --require-release-ready
 ```
 
 Keep these gates closed until their recorded requirements are met. Do not mark external requirements complete merely to pass a check.

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from scripts.wiki import BANNER_DIR, PAGES, WIKI_URL, check_assets, is_wiki_reference
 from scripts.check_coverage import check
 from scripts.check_repository import check_links
-from scripts.run_tests import ROOT, run
+from scripts.run_tests import ROOT, load_validation_config, run
 
 
 class CoverageGateTests(unittest.TestCase):
@@ -125,6 +125,8 @@ class DocumentationGateTests(unittest.TestCase):
 
 
 class TestRunnerSafetyTests(unittest.TestCase):
+    minimum_ha = load_validation_config()["home_assistant"][0]
+
     def test_reports_are_exported_with_network_disabled_and_source_read_only(self):
         payload = {"coverage": {"totals": {"percent_covered": 100}}, "xml": "<coverage/>", "tests": 1, "success": True}
         with (
@@ -134,7 +136,7 @@ class TestRunnerSafetyTests(unittest.TestCase):
             ) as docker,
         ):
             with redirect_stdout(io.StringIO()):
-                run("2026.11.0", directory)
+                run(self.minimum_ha, directory)
             self.assertTrue((Path(directory) / "coverage.xml").exists())
             command = docker.call_args.args[0]
             self.assertEqual(command[command.index("--network") + 1], "none")
@@ -142,7 +144,7 @@ class TestRunnerSafetyTests(unittest.TestCase):
 
     def test_unapproved_matrix_version_and_source_report_output_are_refused(self):
         with patch("scripts.run_tests.subprocess.run") as docker:
-            for version, output in (("2099.1.0", "/tmp/test-reports"), ("2026.11.0", ROOT / "reports")):
+            for version, output in (("2099.1.0", "/tmp/test-reports"), (self.minimum_ha, ROOT / "reports")):
                 with self.assertRaises(ValueError):
                     run(version, output)
             docker.assert_not_called()
@@ -154,5 +156,5 @@ class TestRunnerSafetyTests(unittest.TestCase):
             patch("scripts.run_tests.subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(payload))),
         ):
             with self.assertRaises(SystemExit) as error, redirect_stdout(io.StringIO()):
-                run("2026.11.0", directory)
+                run(self.minimum_ha, directory)
             self.assertEqual(error.exception.code, 1)

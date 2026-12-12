@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import stat
 
-MAX_BYTES = 65536
+MAX_JOURNAL_BYTES = 1024 * 1024
 
 
 def _pairs(items: list[tuple[str, Any]]) -> Data:
@@ -31,7 +31,7 @@ def _directory(location: Path | str) -> int:
     return directory
 
 
-def _read_at(directory: int, name: str, *, links: int = 1, limit: int = MAX_BYTES) -> tuple[Data, os.stat_result]:
+def _read_at(directory: int, name: str) -> Data:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
@@ -39,12 +39,12 @@ def _read_at(directory: int, name: str, *, links: int = 1, limit: int = MAX_BYTE
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_size > limit
-            or info.st_nlink != links
+            or info.st_size > MAX_JOURNAL_BYTES
+            or info.st_nlink != 1
         ):
             raise ValueError("private_file_required")
-        value = json.loads(stream.read(limit + 1), object_pairs_hook=_pairs)
-        return value, info
+        value: Data = json.loads(stream.read(MAX_JOURNAL_BYTES + 1), object_pairs_hook=_pairs)
+        return value
 
 
 def read_private(location: Path | str) -> Data:
@@ -52,6 +52,6 @@ def read_private(location: Path | str) -> Data:
     location = Path(location)
     directory = _directory(location.parent)
     try:
-        return _read_at(directory, location.name)[0]
+        return _read_at(directory, location.name)
     finally:
         os.close(directory)

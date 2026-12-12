@@ -13,6 +13,7 @@ from custom_components.homepod_sensor_link.importer import parse_export
 from custom_components.homepod_sensor_link.ui import current_request
 from test_import_discovery_regressions import pairing_dictionary
 import test_flow_lifecycle as flow_fixtures
+from discovery_helpers import empty_browse, simulated_browse
 import test_onboarding_v2 as fixtures
 
 
@@ -58,15 +59,9 @@ class DirectedDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             for i, host in enumerate(hosts)
         ]
         with (
-            patch.object(
-                onboarding.zeroconf,
-                "async_get_async_instance",
-                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-            ),
-            patch.object(onboarding, "AsyncServiceBrowser", return_value=browser),
+            empty_browse(browser),
             patch.object(onboarding, "discover_hosts", AsyncMock(return_value=infos)) as discover,
             patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=lambda info: info)),
-            patch.object(onboarding, "DISCOVERY_WINDOW", 0),
         ):
             found = await onboarding.discover_devices(self.hass, hosts)
         self.assertEqual(len(found), 4)
@@ -89,16 +84,9 @@ class DirectedDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             return browser
 
         with (
-            patch.object(
-                onboarding.zeroconf,
-                "async_get_async_instance",
-                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-            ),
-            patch.object(onboarding, "AsyncServiceBrowser", side_effect=start),
-            patch.object(onboarding, "AsyncServiceInfo", return_value=cached),
+            simulated_browse(start, lambda kind, name: cached),
             patch.object(onboarding, "discover_hosts", AsyncMock(return_value=direct)),
             patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=lambda info: info)),
-            patch.object(onboarding, "DISCOVERY_WINDOW", 0),
             patch.object(onboarding, "confirmed_names", AsyncMock(return_value={})) as confirm,
         ):
             found = await onboarding.discover_devices(self.hass, [shared, preferred], name_accessories={"one"})

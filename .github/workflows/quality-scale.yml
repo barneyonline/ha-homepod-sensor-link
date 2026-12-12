@@ -22,5 +22,5 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - name: Audit evidence without claiming external readiness
-      run: docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python ghcr.io/home-assistant/home-assistant:2026.11.0
+      run: docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0
         scripts/validate_quality_scale.py

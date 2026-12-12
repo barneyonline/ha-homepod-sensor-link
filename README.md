@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/barneyonline/ha-homepod-sensor-link/releases/latest"><img src="https://img.shields.io/github/v/release/barneyonline/ha-homepod-sensor-link" alt="Latest release"></a>
   <a href="https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Known-Limitations"><img src="https://img.shields.io/badge/status-active-brightgreen" alt="Active"></a>
-  <a href="https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started"><img src="https://img.shields.io/badge/Home_Assistant-2026.11%2B-41BDF5?logo=homeassistant&amp;logoColor=white" alt="Home Assistant 2026.11 or newer"></a>
+  <a href="https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started"><img src="https://img.shields.io/badge/Home_Assistant-2026.12%2B-41BDF5?logo=homeassistant&amp;logoColor=white" alt="Home Assistant 2026.12 or newer"></a>
   <a href="#get-started"><img src="https://img.shields.io/badge/install-HA_Marketplace-41BDF5" alt="Install through Home Assistant Marketplace"></a>
 </p>
 
@@ -61,7 +61,7 @@ Temperature, humidity and sensor connection health, alongside options to add, im
 3. Continue setup or open **Settings → Devices & services → Add integration → HomePod Sensor Link**. Import your CSV or JSON export, or enter the credentials manually.
 <!-- ha-marketplace:exclude-end -->
 
-Requires **Home Assistant 2026.11.0+** (Python **3.14+**).
+Requires **Home Assistant 2026.12.0+** (Python **3.14+**).
 
 See the [setup guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Getting-Started), [integration guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Using-the-Integration), [automation examples](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Automation-Examples) and [troubleshooting guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Troubleshooting-and-Support).
 

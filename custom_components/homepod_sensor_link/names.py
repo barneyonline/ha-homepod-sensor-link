@@ -9,15 +9,14 @@ from typing import TypedDict
 from aiohomekit.zeroconf import HomeKitService
 from homeassistant.components import zeroconf
 from homeassistant.core import HomeAssistant
-from zeroconf import BadTypeInNameException, IPVersion, ServiceStateChange, Zeroconf
-from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
+from zeroconf import BadTypeInNameException, IPVersion
+from zeroconf.asyncio import AsyncServiceInfo
 
-from .directed_discovery import canonical_service_name, discover_hosts, dns_name_key
-from .resolution import close_browser, gather_pair, resolve_all
+from .directed_discovery import discover_hosts
+from . import resolution
+from .resolution import canonical_service_name, dns_name_key, gather_pair, resolve_all
 
 AIRPLAY_TYPE = "_airplay._tcp.local."
-DISCOVERY_WINDOW = 5
-RESOLVE_TIMEOUT = 3000
 
 
 class AirPlayService(TypedDict):
@@ -43,30 +42,19 @@ async def discover_airplay(hass: HomeAssistant) -> list[AirPlayService]:
 
     async def browse() -> list[AirPlayService]:
         zc = await zeroconf.async_get_async_instance(hass)
-        names: set[str] = set()
-
-        def changed(zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
-            if state_change is ServiceStateChange.Removed:
-                names.discard(name)
-            else:
-                names.add(name)
-
-        browser = AsyncServiceBrowser(zc.zeroconf, AIRPLAY_TYPE, handlers=[changed])
-        try:
-            await asyncio.sleep(DISCOVERY_WINDOW)
+        async with resolution.browse_services(zc.zeroconf, AIRPLAY_TYPE) as names:
+            await asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS)
 
             async def resolve(name: str) -> AirPlayService | None:
                 try:
-                    info = AsyncServiceInfo(AIRPLAY_TYPE, canonical_service_name(name, AIRPLAY_TYPE))
-                    if not await info.async_request(zc.zeroconf, RESOLVE_TIMEOUT):
+                    info = await resolution.resolve_service(zc.zeroconf, AIRPLAY_TYPE, name)
+                    if info is None:
                         return None
                     return airplay_service(info)
                 except (BadTypeInNameException, OSError, ValueError):
                     return None
 
             return [result for result in await resolve_all(names, resolve) if result is not None]
-        finally:
-            await close_browser(browser)
 
     try:
         return await browse()

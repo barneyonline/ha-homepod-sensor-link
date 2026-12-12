@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import cast
 from .models import Data, Target, Readings, PairingRow
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from aiohomekit.controller.ip import IpController
 from zeroconf.asyncio import AsyncZeroconf
@@ -30,7 +31,7 @@ from aiohomekit.uuid import normalize_uuid
 from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, canonical
+from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, PairingFingerprint, canonical
 
 
 # aiohomekit reports a List Pairings permission denial as UnpairedError.
@@ -69,6 +70,15 @@ def check_current(target: Target) -> Data:
     return data
 
 
+async def _list_pairings(pairing: IpPairing) -> list[PairingRow]:
+    """Read the current table through aiohomekit's untyped pairing API."""
+    return await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
+
+
+def _controller_fingerprint(target: Target) -> PairingFingerprint:
+    return PairingFingerprint.from_pairing_fields(target["ha_id"], target["ha_key"], target["ha_permissions"])
+
+
 class HomeKitBackend:
     def __init__(self, controller: IpController, zeroconf: AsyncZeroconf) -> None:
         self.controller, self.zeroconf = controller, zeroconf
@@ -77,17 +87,23 @@ class HomeKitBackend:
         self.after_write: Callable[[Target], Awaitable[None]] | None = None
 
     @staticmethod
-    def preserved(target: Target, rows: list[PairingRow]) -> None:
-        expected = target.get("expected_pairings")
-        if not expected:
-            return
-        current = canonical(rows)
-        present = any(row["pairingId"] == target["ha_id"] for row in rows)
-        for fingerprint, count in canonical(expected).items():
-            if fingerprint[0] == target["ha_id"] and not present:
-                continue  # a lost reply may mean the add was never accepted
-            if current[fingerprint] < count:
-                raise SafetyFailure("existing_pairings_changed")
+    def _validate_pairings(target: Target, rows: list[PairingRow]) -> tuple[Counter[PairingFingerprint], bool]:
+        """Validate a fresh table and return its snapshot and pinned controller presence."""
+        current = canonical(rows)  # Reject malformed rows and duplicate identifiers first.
+        present = any(row.identifier == target["ha_id"] for row in current)
+        if expected := target.get("expected_pairings"):
+            for fingerprint, count in canonical(expected).items():
+                if fingerprint.identifier == target["ha_id"] and not present:
+                    continue  # a lost reply may mean the add was never accepted
+                if current[fingerprint] < count:
+                    raise SafetyFailure("existing_pairings_changed")
+
+        source = target["source"]
+        if PairingFingerprint.from_pairing_fields(source["iOSPairingId"], source["iOSDeviceLTPK"], 1) not in current:
+            raise SafetyFailure("recovery_admin_changed")
+        if present and _controller_fingerprint(target) not in current:
+            raise SafetyFailure("ha_public_key_changed")
+        return current, present
 
     async def clear_expected(self, target: Target) -> None:
         expected = target.pop("expected_pairings", None)
@@ -259,40 +275,16 @@ class HomeKitBackend:
 
     async def restore_missing(self, target: Target) -> bool:
         async with self.session(target, source=True) as pairing:
-            before = await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
-            canonical(before)  # Validate before permitting any write.
-            self.preserved(target, before)
-            own = [r for r in before if r["pairingId"] == target["source"]["iOSPairingId"]]
-            if (
-                len(own) != 1
-                or own[0]["permissions"] != 1
-                or own[0]["publicKey"].lower() != target["source"]["iOSDeviceLTPK"].lower()
-            ):
-                raise SafetyFailure("recovery_admin_changed")
-            existing = [r for r in before if r["pairingId"] == target["ha_id"]]
-            if existing:
-                if (
-                    len(existing) != 1
-                    or existing[0]["publicKey"].lower() != target["ha_key"].lower()
-                    or existing[0]["permissions"] != target["ha_permissions"]
-                ):
-                    raise SafetyFailure("ha_public_key_changed")
+            before = await _list_pairings(pairing)
+            expected, present = self._validate_pairings(target, before)
+            if present:
                 if target.get("expected_pairings"):
                     await self.clear_expected(target)
                 return False
+            expected[_controller_fingerprint(target)] += 1
             target["expected_pairings"] = [
-                {
-                    "pairingId": row["pairingId"],
-                    "publicKey": row["publicKey"].lower(),
-                    "permissions": row["permissions"],
-                }
-                for row in before
-            ] + [
-                {
-                    "pairingId": target["ha_id"],
-                    "publicKey": target["ha_key"].lower(),
-                    "permissions": target["ha_permissions"],
-                }
+                {"pairingId": row.identifier, "publicKey": row.public_key, "permissions": row.permissions}
+                for row in expected.elements()
             ]
             if self.before_write:
                 await self.before_write(target)
@@ -302,9 +294,7 @@ class HomeKitBackend:
             await cast(Callable[[str, str, str], Awaitable[None]], pairing.add_pairing)(
                 target["ha_id"], target["ha_key"], "User"
             )
-            after = await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
-            expected = canonical(before)
-            expected[(target["ha_id"], target["ha_key"].lower(), target["ha_permissions"])] += 1
+            after = await _list_pairings(pairing)
             if canonical(after) != expected:
                 raise SafetyFailure("existing_pairings_changed")
             await self.clear_expected(target)
@@ -313,27 +303,12 @@ class HomeKitBackend:
     async def inspect_recovery(self, target: Target) -> Data:
         """Read-only commissioning check; return counts/booleans, never keys."""
         async with self.session(target, source=True) as pairing:
-            rows = await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
-            canonical(rows)
-            self.preserved(target, rows)
-            own = [r for r in rows if r["pairingId"] == target["source"]["iOSPairingId"]]
-            if (
-                len(own) != 1
-                or own[0]["permissions"] != 1
-                or own[0]["publicKey"].lower() != target["source"]["iOSDeviceLTPK"].lower()
-            ):
-                raise SafetyFailure("recovery_admin_changed")
-            ha = [r for r in rows if r["pairingId"] == target["ha_id"]]
-            if ha and (
-                len(ha) != 1
-                or ha[0]["publicKey"].lower() != target["ha_key"].lower()
-                or ha[0]["permissions"] != target["ha_permissions"]
-            ):
-                raise SafetyFailure("ha_public_key_changed")
+            rows = await _list_pairings(pairing)
+            _, present = self._validate_pairings(target, rows)
             return {
                 "entry_id": target["entry_id"],
                 "recovery_admin_verified": True,
-                "ha_identity_present": bool(ha),
+                "ha_identity_present": present,
                 "pairing_count": len(rows),
             }
 
