@@ -14,13 +14,35 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- Schedule read retries for unreachable active HomePods at 10, 30 and 60 seconds after the initial poll or a missed poll with fresh readings. Skip missed slots and busy checks to avoid back-to-back retries. If every HomePod is unreachable during preflight, Home Assistant retries setup. Retries verify sensor publication without initiating pairing repair or delaying the regular five-minute schedule.
-- Give sensors awaiting a first sample up to 250 ms before reporting unavailable, while ready sensors publish immediately.
+- None
 
 ### 🔧 Improvements
 
-- Recover accessory-only irestore exports using `--controller-from` with a second authorised export from the same Apple Home. The local reducer also flags deleted controller labels and empty records when no controller is found (#57).
-- Include anonymous per-device read counts, timings, connection route and the most recent failure stage and exception type in downloaded diagnostics. Counters, the last successful read duration and the last failure survive reloads. Startup timings include unsuccessful setup attempts through the first verified report.
+- None
+
+### 🔄 Other changes
+
+- None
+
+## v1.5.1 - 2026-12-13
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Retry unreachable active HomePods at 10, 30 and 60 seconds after the initial poll or a missed poll while readings are fresh. Skip missed retries and busy checks to avoid back-to-back attempts. If every HomePod is unreachable during preflight, Home Assistant retries setup. Read retries verify sensor publication without starting pairing repair or delaying the next five-minute poll. (#56)
+- Allow up to 250 ms for a sensor’s first sample before reporting it unavailable. Sensors with readings publish immediately. (#56)
+
+### 🔧 Improvements
+
+- Include anonymous per-device read counts, timings, connection route and the most recent failure stage and exception type in downloaded diagnostics. Counters, the last successful read duration and the last failure survive reloads. Startup timings include unsuccessful setup attempts through the first verified report. (#56)
+- Recover accessory-only irestore exports by using `--controller-from` with a second authorised export from the same Apple Home. The local reducer also flags deleted controller labels and empty records when it cannot find a controller. (#57, #58)
 
 ### 🔄 Other changes
 
