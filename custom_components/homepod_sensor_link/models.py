@@ -9,7 +9,19 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, TypedDict
+
+ReadStage = Literal["connection", "discovery", "sensor_inventory", "sensor_read", "cleanup", "preservation"]
+ReadRoute = Literal["saved", "discovery", "saved_fallback"]
+
+
+class ReadFailure(TypedDict):
+    time: float
+    stage: ReadStage
+    route: ReadRoute
+    type: str
+    duration_ms: int
+
 
 type Data = dict[str, Any]
 type Target = Data
