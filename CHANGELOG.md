@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
+- Recover accessory-only irestore exports using `--controller-from` with a second authorised export from the same Apple Home. The local reducer also flags deleted controller labels and empty records when no controller is found (#57).
 - Include anonymous per-device read counts, timings, connection route and the most recent failure stage and exception type in downloaded diagnostics. Counters, the last successful read duration and the last failure survive reloads. Startup timings include unsuccessful setup attempts through the first verified report.
 
 ### 🔄 Other changes
