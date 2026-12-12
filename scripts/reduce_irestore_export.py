@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,11 @@ from tempfile import NamedTemporaryFile
 HAP_GROUP = "com.apple.hap.pairing"
 GROUP_VALUES = {"string": HAP_GROUP, "[]uint8": base64.b64encode(HAP_GROUP.encode("ascii")).decode("ascii")}
 BTLE_LABEL = b"BTLE HomeKit Accessory Identifier"
+CONTROLLER_LABELS = {
+    b"HomeKit Pairing Identity",
+    b"HomeKit Pairing Identity Backup",
+    b"Backup of identity used to pair with HomeKit accessories",
+}
 ACCESSORY_LABEL = b"Paired HomeKit Accessory"
 TEXT_CONTROLLER = re.compile(rb"[0-9a-fA-F]{64}\+[0-9a-fA-F]{64}")
 TEXT_ACCESSORY = re.compile(rb"[0-9a-fA-F]{64}")
@@ -26,7 +32,7 @@ def unique_fields(pairs):
 
 
 def pairing_fields(record):
-    """Return declared field types for a live pairing record."""
+    """Return declared field types for a pairing record, including deletion markers."""
     group = record.get("agrp")
     if group not in GROUP_VALUES.values():
         return None
@@ -54,8 +60,6 @@ def pairing_fields(record):
         tomb = record["tomb"]
         if fields["tomb"] != "int64" or type(tomb) is not int or tomb not in (0, 1):
             raise ValueError
-        if tomb == 1:
-            return None
     return fields
 
 
@@ -74,12 +78,70 @@ def declared_bytes(record, fields, name):
     return b""
 
 
-def has_controller_value(record, fields, label_names):
-    """Recognise controller candidates before Home Assistant validates their keys."""
-    value = declared_bytes(record, fields, "v_Data")
-    if TEXT_CONTROLLER.fullmatch(value):
-        return True
-    return len(value) == 64 and not (ACCESSORY_LABEL in label_names and TEXT_ACCESSORY.fullmatch(value))
+@dataclass(repr=False)
+class PairingRecords:
+    selected: list = field(default_factory=list)
+    controller_candidates: list = field(default_factory=list)
+    deleted_identity: bool = False
+    empty_record: bool = False
+    has_accessory: bool = False
+
+
+def read_pairings(source):
+    """Keep live HAP records and note possible gaps without disclosing any record data."""
+    with source.open("rb") as file:
+        data = json.load(file, object_pairs_hook=unique_fields)
+    records = data["General"]
+    result = PairingRecords()
+    if records is None:
+        return result
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValueError
+    for record in records:
+        if record.get("_fieldOrder") == record.get("_fieldTypes") == "" and all(
+            name.startswith("_") for name in record
+        ):
+            result.empty_record = True
+            continue
+        fields = pairing_fields(record)
+        if fields is None:
+            continue
+        labels = {declared_bytes(record, fields, name).partition(b":")[0] for name in ("svce", "labl", "desc")}
+        if BTLE_LABEL in labels:
+            continue
+        if record.get("tomb") == 1:
+            if labels & CONTROLLER_LABELS:
+                result.deleted_identity = True
+            continue
+        result.selected.append(record)
+        value = declared_bytes(record, fields, "v_Data")
+        if len(value) == 32 or (ACCESSORY_LABEL in labels and TEXT_ACCESSORY.fullmatch(value)):
+            result.has_accessory = True
+        elif len(value) == 64 or TEXT_CONTROLLER.fullmatch(value):
+            # A raw controller and a hexadecimal accessory pin can both occupy 64 bytes.
+            # Home Assistant validates ambiguous candidates against the derived public key.
+            result.controller_candidates.append(record)
+    return result
+
+
+def report_export_gaps(records):
+    if records.deleted_identity:
+        print("Found a deleted controller identity label. Deleted records cannot be used.", file=sys.stderr)
+    if records.empty_record:
+        print("Found an empty record. irestore may have failed to decode an item of unknown type.", file=sys.stderr)
+
+
+def report_missing_identity(records):
+    report_export_gaps(records)
+    print(
+        "The export contains no HomeKit controller identity in a recognised format (irestore_no_controller). "
+        "Paired HomeKit Accessory values with 64 hexadecimal characters are accessory public keys. "
+        "Setup also needs an administrator's controller key pair. "
+        "If you selected records manually, run this tool on the original irestore export. "
+        "Try an encrypted backup from an administrator of the same Apple Home. "
+        "To keep the original accessory keys, use --controller-from with the second irestore JSON file.",
+        file=sys.stderr,
+    )
 
 
 def main():
@@ -88,28 +150,47 @@ def main():
         "Paste the new JSON file into HomePod Sensor Link."
     )
     parser.add_argument("source", type=Path, help="path to the keychain.json file exported by irestore v0.4.0")
-    source = parser.parse_args().source
-
+    parser.add_argument(
+        "--controller-from",
+        type=Path,
+        help="use controller candidates from a second authorised irestore export of the same Apple Home "
+        "only when the source has none. Home Assistant verifies the keys and permissions.",
+    )
+    args = parser.parse_args()
+    source = args.source
     try:
-        with source.open("rb") as file:
-            data = json.load(file, object_pairs_hook=unique_fields)
-        records = data["General"]
-        if records is None:
-            records = []
-        if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
-            raise ValueError
-        selected = []
-        has_controller = False
-        for record in records:
-            fields = pairing_fields(record)
-            if fields is None:
-                continue
-            labels = {declared_bytes(record, fields, name) for name in ("svce", "labl", "desc")}
-            label_names = {label.partition(b":")[0] for label in labels}
-            if BTLE_LABEL in label_names:
-                continue
-            selected.append(record)
-            has_controller = has_controller or has_controller_value(record, fields, label_names)
+        primary = read_pairings(source)
+        if not primary.selected:
+            report_export_gaps(primary)
+            print("No HomeKit pairing records were found in the irestore export.", file=sys.stderr)
+            return 1
+        if args.controller_from and primary.controller_candidates:
+            print(
+                "The original export already has possible controller records. Try it without --controller-from. "
+                "If Home Assistant reports irestore_no_controller, use a separate copy with only confirmed "
+                "accessory records as the first file. Keep the original unchanged.",
+                file=sys.stderr,
+            )
+            return 1
+        selected = primary.selected
+        if args.controller_from:
+            if not primary.has_accessory:
+                report_export_gaps(primary)
+                print("No accessory keys were found in the original export.", file=sys.stderr)
+                return 1
+            supplement = read_pairings(args.controller_from)
+            if not supplement.controller_candidates:
+                report_export_gaps(supplement)
+                print(
+                    "No controller identity found in the second export (irestore_no_controller). "
+                    "Choose another administrator export from the same Apple Home.",
+                    file=sys.stderr,
+                )
+                return 1
+            selected = [*primary.selected, *supplement.controller_candidates]
+        elif not primary.controller_candidates:
+            report_missing_identity(primary)
+            return 1
         content = json.dumps({"General": selected}, separators=(",", ":")).encode("utf-8")
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
         print(
@@ -118,12 +199,6 @@ def main():
         )
         return 1
 
-    if not selected:
-        print("No HomeKit pairing records were found in the irestore export.", file=sys.stderr)
-        return 1
-    if not has_controller:
-        print("The export contains no HomeKit controller identity. Try a fresh encrypted backup.", file=sys.stderr)
-        return 1
     if len(content) > MAX_IMPORT_BYTES:
         print("The HomeKit records still exceed 6 MiB. Select the records for the intended HomePods.", file=sys.stderr)
         return 1

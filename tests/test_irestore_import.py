@@ -451,11 +451,33 @@ class IrestoreParserTests(unittest.TestCase):
             self.assertEqual(parse_export(csv), expected)
 
 
-class IrestoreReductionTests(unittest.TestCase):
-    def run_reducer(self, source):
-        script = Path(__file__).resolve().parents[1] / "scripts/reduce_irestore_export.py"
-        return subprocess.run([sys.executable, script, source], capture_output=True, text=True, check=False)
+def write_export(path, rows):
+    path.write_text(json.dumps({"General": rows}), encoding="utf-8")
 
+
+def run_reducer(source, controller_rows=None):
+    script = Path(__file__).resolve().parents[1] / "scripts/reduce_irestore_export.py"
+    command = [sys.executable, script, source]
+    if controller_rows is not None:
+        second = source.parent / "admin.json"
+        write_export(second, controller_rows)
+        command.extend(["--controller-from", second])
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+def combine_exports(rows, controller_rows):
+    """Run the standalone reducer and return the only output from a successful merge."""
+    with TemporaryDirectory() as directory:
+        source = Path(directory) / "keychain.json"
+        write_export(source, rows)
+        result = run_reducer(source, controller_rows)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        (output,) = source.parent.glob("homepod-irestore-*.json")
+        return output.read_text(encoding="utf-8")
+
+
+class IrestoreReductionTests(unittest.TestCase):
     def bluetooth_record(self):
         row = record("bluetooth-metadata", bytes(16))
         row["_fieldOrder"] += ",desc"
@@ -481,7 +503,7 @@ class IrestoreReductionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "keychain.json"
             source.write_bytes(raw)
-            result = self.run_reducer(source)
+            result = run_reducer(source)
             self.assertEqual(result.returncode, 0, result.stderr)
             (output,) = source.parent.glob("homepod-irestore-*.json")
             self.assertIn(output.name, result.stdout)
@@ -491,7 +513,7 @@ class IrestoreReductionTests(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
             self.assertNotIn("unrelated-synthetic-password", result.stdout + result.stderr)
-            again = self.run_reducer(source)
+            again = run_reducer(source)
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(len(list(source.parent.glob("homepod-irestore-*.json"))), 2)
 
@@ -510,11 +532,88 @@ class IrestoreReductionTests(unittest.TestCase):
             with self.subTest(message=message), TemporaryDirectory() as directory:
                 source = Path(directory) / "keychain.json"
                 source.write_text(raw, encoding="utf-8")
-                result = self.run_reducer(source)
+                result = run_reducer(source)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("sensitive-synthetic-value", result.stdout + result.stderr)
                 self.assertEqual(list(source.parent.iterdir()), [source])
+
+    def test_accessory_only_export_needs_a_separate_controller_identity(self):
+        identity, accessory, _ = fixtures.export_fixture()
+        controller, paired, _ = text_dump(identity, accessory)["General"]
+        rows = [paired]
+        for index in range(30):
+            identifier = ":".join(f"{n:02X}" for n in range(index, index + 6))
+            rows.append(labeled_record(identifier, os.urandom(32).hex().encode(), "Paired HomeKit Accessory"))
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "keychain.json"
+            write_export(source, rows)
+            with self.assertRaisesRegex(SafetyFailure, "^irestore_no_controller$"):
+                parse_export(source.read_bytes())
+            result = run_reducer(source)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("64 hexadecimal characters", result.stderr)
+            self.assertIn("accessory public keys", result.stderr)
+            self.assertIn("irestore_no_controller", result.stderr)
+            self.assertEqual(list(source.parent.iterdir()), [source])
+
+        other = labeled_record(accessory["accessory_id"], os.urandom(32).hex().encode(), "Paired HomeKit Accessory")
+        content = combine_exports(rows, [other, controller])
+        self.assertEqual(json.loads(content)["General"], [*rows, controller])
+        credentials = parse_export(content)
+        self.assertEqual(len(credentials["accessories"]), 31)
+        self.assertEqual(credentials["controllers"], [identity])
+
+    def test_ambiguous_raw_candidate_requires_an_accessory_only_copy(self):
+        identity, accessory, _ = fixtures.export_fixture()
+        controller, paired, _ = text_dump(identity, accessory)["General"]
+        ambiguous = labeled_record("metadata", bytes(64), "Paired HomeKit Accessory")
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "keychain.json"
+            write_export(source, [paired, ambiguous])
+            original = source.read_bytes()
+            with self.assertRaisesRegex(SafetyFailure, "^irestore_no_controller$"):
+                parse_export(original)
+            result = run_reducer(source, [controller])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only confirmed accessory records", result.stderr)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(list(source.parent.glob("homepod-irestore-*.json")), [])
+        expected = parse_export(json.dumps(dump(identity, accessory)))
+        self.assertEqual(parse_export(combine_exports([paired], [controller])), expected)
+
+    def test_controller_supplement_requires_live_records_and_never_replaces_an_identity(self):
+        identity, accessory, _ = fixtures.export_fixture()
+        controller, paired, bluetooth = text_dump(identity, accessory)["General"]
+        deleted = {**controller, "tomb": 1}
+        partial = {"_fieldOrder": "", "_fieldTypes": "", "_class": 6, "_version": 3}
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "keychain.json"
+            for rows in ([deleted, partial], [paired, deleted, partial]):
+                write_export(source, rows)
+                result = run_reducer(source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("deleted controller", result.stderr)
+                self.assertIn("empty record", result.stderr)
+                self.assertNotIn(controller["acct"], result.stderr)
+                self.assertNotIn(controller["v_Data"], result.stderr)
+            write_export(source, [paired])
+            result = run_reducer(source, [deleted, paired, bluetooth])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("deleted controller", result.stderr)
+            self.assertIn("another administrator export", result.stderr)
+            self.assertNotIn("--controller-from", result.stderr)
+            self.assertEqual(list(source.parent.glob("homepod-irestore-*.json")), [])
+            for rows, extra in (
+                ([paired], [{**controller, "tomb": True}]),
+                ([paired, controller], [controller]),
+                ([], [controller]),
+                ([record("metadata", bytes(36))], [controller]),
+            ):
+                write_export(source, rows)
+                result = run_reducer(source, extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(source.parent.glob("homepod-irestore-*.json")), [])
 
     def test_reducer_keeps_text_keys_but_ignores_suffixed_bluetooth_metadata(self):
         identity, accessory, _ = fixtures.export_fixture()
@@ -529,13 +628,13 @@ class IrestoreReductionTests(unittest.TestCase):
         self.assertEqual(parse_export(json.dumps(data)), expected)
         with TemporaryDirectory() as directory:
             source = Path(directory) / "keychain.json"
-            source.write_text(json.dumps({"General": data["General"][1:]}), encoding="utf-8")
-            result = self.run_reducer(source)
+            write_export(source, data["General"][1:])
+            result = run_reducer(source)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no HomeKit controller identity", result.stderr)
             self.assertEqual(list(source.parent.iterdir()), [source])
             source.write_text(json.dumps(data), encoding="utf-8")
-            result = self.run_reducer(source)
+            result = run_reducer(source)
             self.assertEqual(result.returncode, 0, result.stderr)
             (output,) = source.parent.glob("homepod-irestore-*.json")
             self.assertEqual(json.loads(output.read_bytes()), {"General": [*data["General"][:2], metadata]})
@@ -557,7 +656,7 @@ class IrestoreReductionTests(unittest.TestCase):
                     parse_export(content)
                 source = Path(directory) / "keychain.json"
                 source.write_bytes(content)
-                result = self.run_reducer(source)
+                result = run_reducer(source)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("could not read", result.stderr)
                 self.assertEqual(list(source.parent.iterdir()), [source])
@@ -584,7 +683,7 @@ class IrestoreReductionTests(unittest.TestCase):
             with TemporaryDirectory() as directory:
                 source = Path(directory) / "keychain.json"
                 source.write_bytes(content)
-                result = self.run_reducer(source)
+                result = run_reducer(source)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 (reduced,) = source.parent.glob("homepod-irestore-*.json")
                 self.assertEqual(parse_export(reduced.read_bytes()), expected)
@@ -1098,6 +1197,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.vault.records(), {})
 
     async def test_specific_export_errors_keep_the_form_empty(self):
+        paired = text_dump(self.source, self.accessory)["General"][1]
         unsupported = text_dump(self.source, self.accessory)
         unsupported["General"][0]["v_Data"] = b64(b"unsupported key")
         mismatched = text_dump(self.source, self.accessory)
@@ -1108,6 +1208,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             flow = self.flow()
             for raw, reason in (
                 (json.dumps({"General": []}), "irestore_no_controller"),
+                (json.dumps({"General": [paired]}), "irestore_no_controller"),
                 (json.dumps(unsupported), "irestore_unsupported_key_format"),
                 (json.dumps(mismatched), "irestore_controller_key_mismatch"),
                 (json.dumps(conflicting), "irestore_conflicting_records"),
@@ -1227,6 +1328,23 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             form = await manage_flow.async_step_manage_resume()
             self.assertEqual(form["errors"], {"base": "accessory_pin_required"})
             self.assertEqual((await manage_flow.async_step_manage_resume({}))["step_id"], "credentials")
+
+    async def test_split_export_reaches_setup_with_original_pin_and_supplemental_controller(self):
+        controller, paired, _ = text_dump(self.source, self.accessory)["General"]
+
+        content = await asyncio.to_thread(combine_exports, [paired], [controller])
+        async with self.flow_environment() as backend:
+            flow = self.flow()
+            await flow.async_step_user()
+            flow._selected = flow._recovery_ids = [self.target["accessory_id"]]
+            result = await self.finish_flow(
+                flow, await flow.async_step_credential_export({"credential_export": content})
+            )
+            self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+            trial = backend.inspect_recovery.await_args.args[0]
+            self.assertEqual(trial["accessory_key"], self.accessory["accessory_key"])
+            self.assertEqual(trial["source"], self.source)
+            backend.read_ha.assert_awaited()
 
     async def test_import_cannot_bypass_existing_administrator_permission_validation(self):
         flow = self.flow()
