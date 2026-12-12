@@ -16,7 +16,6 @@ from custom_components.homepod_sensor_link.credentials import validate_target
 from custom_components.homepod_sensor_link.engine import SafetyFailure
 from custom_components.homepod_sensor_link.importer import parse_export
 from custom_components.homepod_sensor_link.vault import DATA_FILE, _load, _write
-from custom_components.homepod_sensor_link.secure_storage import read_private
 import test_onboarding_v2 as fixtures
 from test_recovery import fixture, keypair
 
@@ -166,8 +165,15 @@ class BoundaryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         location.parent.mkdir(parents=True, mode=0o700)
         location.write_text('{"version":2,"version":2}')
         location.chmod(0o600)
-        with self.assertRaises(ValueError):
-            read_private(location)
+        with self.assertRaisesRegex(ValueError, "duplicate_field"):
+            _load(self.directory.name)
+        payload = '{"version":2,"records":{},"states":{}}'
+        location.write_text(payload.ljust(1024 * 1024))
+        self.assertEqual(_load(self.directory.name), json.loads(payload))
+        with location.open("a") as stream:
+            stream.write(" ")
+        with self.assertRaisesRegex(ValueError, "private_file_required"):
+            _load(self.directory.name)
         location.unlink()
         self.assertEqual(_load(self.directory.name)["records"], {})
         for data in (

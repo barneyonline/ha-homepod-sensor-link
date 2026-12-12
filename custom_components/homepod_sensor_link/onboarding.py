@@ -6,8 +6,8 @@ from .models import Data
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from collections.abc import AsyncIterator, Callable, Awaitable
-from zeroconf import BadTypeInNameException, ServiceStateChange, Zeroconf
-from zeroconf.asyncio import AsyncZeroconf, AsyncServiceBrowser, AsyncServiceInfo
+from zeroconf import BadTypeInNameException
+from zeroconf.asyncio import AsyncZeroconf, AsyncServiceInfo
 
 
 from contextlib import asynccontextmanager
@@ -19,16 +19,13 @@ from aiohomekit.controller.ip import IpController
 from aiohomekit.zeroconf import HomeKitService
 from homeassistant.components import zeroconf
 
-from .directed_discovery import canonical_service_name, discover_hosts
+from .directed_discovery import HAP_TYPE, discover_hosts
 from .credentials import DOMAIN
 from .backend import HomeKitBackend
 from .names import discover_airplay, confirmed_names
 from .vault import Vault
-from .resolution import close_browser, gather_pair, resolve_all
-
-DISCOVERY_WINDOW = 5
-DISCOVERY_RESOLVE_TIMEOUT = 3000
-HAP_TYPE = "_hap._tcp.local."
+from . import resolution
+from .resolution import gather_pair, resolve_all
 
 
 @asynccontextmanager
@@ -54,29 +51,18 @@ async def _discover_candidates(
 ) -> tuple[dict[str, Data], dict[str, set[str]]]:
     """Actively browse before resolving, rather than snapshot a partial cache."""
     zc = await zeroconf.async_get_async_instance(hass)
-    names: set[str] = set()
-
-    def changed(zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
-        if state_change is ServiceStateChange.Removed:
-            names.discard(name)
-        else:
-            names.add(name)
-
-    browser = AsyncServiceBrowser(zc.zeroconf, HAP_TYPE, handlers=[changed])
-    try:
+    async with resolution.browse_services(zc.zeroconf, HAP_TYPE) as names:
         if hosts:
-            _, directed = await gather_pair(asyncio.sleep(DISCOVERY_WINDOW), discover_hosts(hosts))
+            _, directed = await gather_pair(asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS), discover_hosts(hosts))
         else:
             directed = []
-            await asyncio.sleep(DISCOVERY_WINDOW)
-    finally:
-        await close_browser(browser)
+            await asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS)
 
     async def resolve(name: str, info: AsyncServiceInfo | None = None) -> tuple[str, Data] | None:
         try:
             if info is None:
-                info = AsyncServiceInfo(HAP_TYPE, canonical_service_name(name, HAP_TYPE))
-                if not await info.async_request(zc.zeroconf, DISCOVERY_RESOLVE_TIMEOUT):
+                info = await resolution.resolve_service(zc.zeroconf, HAP_TYPE, name)
+                if info is None:
                     return None
             description = HomeKitService.from_service_info(info)
             if not str(description.model).lower().startswith("homepod"):

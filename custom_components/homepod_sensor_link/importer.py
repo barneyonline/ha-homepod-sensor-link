@@ -16,7 +16,7 @@ from .credentials import _public
 from .engine import SafetyFailure
 
 MAX_IMPORT = 131072
-# HA 2026.11.0 permits 16 MiB HTTP requests. The browser JSON-encodes the
+# HA 2026.12.0 permits 16 MiB HTTP requests. The browser JSON-encodes the
 # pasted text, which can double valid irestore JSON bytes. Leave room for
 # that escaping and the request envelope.
 # Only irestore dumps get this allowance; normalized formats retain MAX_IMPORT.

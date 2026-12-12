@@ -42,8 +42,13 @@ print(json.dumps({"coverage": json.loads(Path("/tmp/coverage.json").read_text())
 """
 
 
+def load_validation_config():
+    """Read the pinned runtime matrix used by the runner and its contract tests."""
+    return json.loads((ROOT / "devtools/validation.json").read_text())
+
+
 def run(version, output):
-    config = json.loads((ROOT / "devtools/validation.json").read_text())
+    config = load_validation_config()
     if version not in config["home_assistant"]:
         raise ValueError("Version is outside the deliberate compatibility matrix")
     output = Path(output).resolve()

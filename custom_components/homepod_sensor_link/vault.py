@@ -18,7 +18,7 @@ from pathlib import Path
 import secrets
 
 from .engine import RecoveryPaused, SafetyFailure
-from .secure_storage import _directory, _read_at
+from .secure_storage import MAX_JOURNAL_BYTES, _directory, _read_at, read_private
 
 DOMAIN = "homepod_sensor_link"
 DATA_FILE = ".storage/homepod_sensor_link/data.json"
@@ -66,11 +66,11 @@ def _write(config_dir: str, data: Data) -> None:
     temporary = ".pending-" + secrets.token_hex(12)
     try:
         try:
-            _read_at(directory, location.name, limit=1048576)
+            _read_at(directory, location.name)
         except FileNotFoundError:
             pass
         encoded = json.dumps(data, allow_nan=False)
-        if len(encoded.encode()) > 1048576:
+        if len(encoded.encode()) > MAX_JOURNAL_BYTES:
             raise SafetyFailure("inventory_capacity")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         with os.fdopen(fd, "w") as stream:
@@ -101,23 +101,16 @@ def _load(config_dir: str) -> Data:
     if location.parent.parent.is_symlink():
         raise SafetyFailure("unsafe_storage")
     try:
-        directory = _directory(location.parent)
+        data = read_private(location)
     except FileNotFoundError:
         return {"version": 2, "records": {}, "states": {}}
-    try:
-        try:
-            data, _ = _read_at(directory, location.name, limit=1048576)
-        except FileNotFoundError:
-            return {"version": 2, "records": {}, "states": {}}
-        if (
-            data.get("version") != 2
-            or not isinstance(data.get("records"), dict)
-            or not isinstance(data.get("states"), dict)
-        ):
-            raise SafetyFailure("invalid_private_inventory")
-        return data
-    finally:
-        os.close(directory)
+    if (
+        data.get("version") != 2
+        or not isinstance(data.get("records"), dict)
+        or not isinstance(data.get("states"), dict)
+    ):
+        raise SafetyFailure("invalid_private_inventory")
+    return data
 
 
 async def async_drain_future[T](future: asyncio.Future[T]) -> asyncio.CancelledError | None:

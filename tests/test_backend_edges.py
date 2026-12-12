@@ -102,17 +102,42 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
             await self.backend.clear_expected(self.target)
         self.assertEqual(self.target["expected_pairings"], proof)
 
-    async def test_admin_and_ha_table_pins_are_validated_and_accepted_checkpoint_clears(self):
+    def pairing_rows(self):
         admin = {
             "pairingId": self.target["source"]["iOSPairingId"],
             "publicKey": self.target["source"]["iOSDeviceLTPK"],
             "permissions": 1,
         }
         own = {"pairingId": self.target["ha_id"], "publicKey": self.target["ha_key"], "permissions": 0}
-        for rows in ([{**admin, "permissions": 0}], [admin, {**own, "permissions": 1}]):
+        return admin, own
+
+    async def test_public_key_case_is_ignored_but_controller_id_case_is_exact(self):
+        admin, own = self.pairing_rows()
+        for row in (admin, own):
+            row["publicKey"] = row["publicKey"].upper()
+        self.pairing.list_pairings.return_value = [admin, own]
+        self.assertTrue(await self.backend.pairing_present(self.target))
+        self.assertFalse(await self.backend.restore_missing(self.target))
+        admin["pairingId"] = admin["pairingId"].upper()
+        with self.assertRaisesRegex(SafetyFailure, "recovery_admin_changed"):
+            await self.backend.restore_missing(self.target)
+        self.pairing.add_pairing.assert_not_called()
+
+    async def test_admin_and_ha_table_pins_are_validated_and_accepted_checkpoint_clears(self):
+        admin, own = self.pairing_rows()
+        for rows, reason in (
+            ([{**admin, "permissions": 0}], "recovery_admin_changed"),
+            ([admin, {**own, "permissions": 1}], "ha_public_key_changed"),
+            ([admin, own, own], "invalid_pairing_list"),
+        ):
             self.pairing.list_pairings.return_value = rows
-            with self.assertRaises(SafetyFailure):
-                await self.backend.inspect_recovery(self.target)
+            for operation in (self.backend.inspect_recovery, self.backend.restore_missing):
+                with (
+                    self.subTest(operation=operation.__name__, reason=reason),
+                    self.assertRaisesRegex(SafetyFailure, reason),
+                ):
+                    await operation(self.target)
+                self.pairing.add_pairing.assert_not_called()
         self.pairing.list_pairings.return_value = [admin]
         self.assertFalse(await self.backend.pairing_present(self.target))
         self.target["expected_pairings"] = [admin, own]

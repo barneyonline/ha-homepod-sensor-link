@@ -3,14 +3,57 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable
+from string import ascii_lowercase, ascii_uppercase
 import sys
 
-from zeroconf.asyncio import AsyncServiceBrowser
+from zeroconf import ServiceStateChange, Zeroconf
+from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
 
 from .vault import async_drain_future
 
 RESOLVE_WORKERS = 32
+DISCOVERY_WINDOW_SECONDS = 5
+RESOLVE_TIMEOUT_MS = 3000
+_DNS_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def dns_name_key(name: str) -> str:
+    return name.translate(_DNS_CASE)
+
+
+def canonical_service_name(name: str, service_type: str) -> str:
+    """Normalize the service suffix without changing the display label."""
+    if dns_name_key(name).endswith("." + service_type):
+        return name[: -len(service_type)] + service_type
+    return name
+
+
+async def resolve_service(zc: Zeroconf, service_type: str, name: str) -> AsyncServiceInfo | None:
+    """Resolve one browsed service using its canonical DNS suffix."""
+    info = AsyncServiceInfo(service_type, canonical_service_name(name, service_type))
+    if not await info.async_request(zc, RESOLVE_TIMEOUT_MS):
+        return None
+    return info
+
+
+@asynccontextmanager
+async def browse_services(zc: Zeroconf, service_type: str) -> AsyncIterator[set[str]]:
+    """Track active service names until the caller finishes browsing."""
+    names: set[str] = set()
+
+    def changed(zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
+        if state_change is ServiceStateChange.Removed:
+            names.discard(name)
+        else:
+            names.add(name)
+
+    browser = AsyncServiceBrowser(zc, service_type, handlers=[changed])
+    try:
+        yield names
+    finally:
+        await close_browser(browser)
 
 
 async def close_browser(browser: AsyncServiceBrowser) -> None:

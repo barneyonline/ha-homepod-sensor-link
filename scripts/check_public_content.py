@@ -24,12 +24,15 @@ RULES = {
 FORBIDDEN_PARTS = {".storage", "exports", "backups", "diagnostics", "outputs", "work", "logs"}
 FORBIDDEN_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".zip", ".log"}
 
-# Exact public registry digests verified for workflow tooling on 8 November 2026.
+# Exact public registry digests verified for workflow tooling.
 # Only complete references are recognised; unknown digests and bare hashes still fail.
 # Historical pins remain necessary for auditing reachable Git history.
 PUBLIC_IMAGE_PINS = {
     "python:3.14-slim@sha256:" + "af8a5aa14780025dbfbcfbc81bd8a91e" + "bd87711dd5b0f48ed71090949dd7cb1d",
     "ghcr.io/hacs/action@sha256:" + "a0336b447da4500204122cabea01cac1" + "e0992840d8b927535782ddd5b601f698",
+    "ghcr.io/home-assistant/home-assistant@sha256:"
+    + "c9919da0a62f34530d1c640e15c4ec14"
+    + "5e86360e22c30d6c55fb59304824f6b6",
     "ghcr.io/home-assistant/home-assistant@sha256:"
     + "c6c1ca9931036bf3a2c4cc088d8db25dfea"
     + "3b33935a5ecc83c40349462e2f69e",

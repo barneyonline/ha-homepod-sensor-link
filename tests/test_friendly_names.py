@@ -18,6 +18,7 @@ from custom_components.homepod_sensor_link import names, onboarding, vault
 from custom_components.homepod_sensor_link.credentials import DOMAIN
 from custom_components.homepod_sensor_link.sensor import Measurement
 from test_boundary_failures import native_config
+from discovery_helpers import empty_browse, simulated_browse
 import test_onboarding_v2 as fixtures
 
 
@@ -134,14 +135,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             def ip_addresses_by_version(self, version):
                 return [ipaddress.ip_address("192.0.2.1")]
 
-        with (
-            patch.object(
-                names.zeroconf, "async_get_async_instance", AsyncMock(return_value=SimpleNamespace(zeroconf=0))
-            ),
-            patch.object(names, "AsyncServiceBrowser", side_effect=start),
-            patch.object(names, "AsyncServiceInfo", Info),
-            patch.object(names, "DISCOVERY_WINDOW", 0),
-        ):
+        with simulated_browse(start, Info):
             result = await names.discover_airplay(self.hass)
         self.assertEqual(
             result, [{"instance": f"test room.{names.AIRPLAY_TYPE}", "name": "Test Room", "addresses": {"192.0.2.1"}}]
@@ -150,13 +144,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         browser.async_cancel.assert_awaited_once()
 
         browser.async_cancel.side_effect = OSError("cleanup failed")
-        with (
-            patch.object(
-                names.zeroconf, "async_get_async_instance", AsyncMock(return_value=SimpleNamespace(zeroconf=0))
-            ),
-            patch.object(names, "AsyncServiceBrowser", return_value=browser),
-            patch.object(names, "DISCOVERY_WINDOW", 0),
-        ):
+        with empty_browse(browser):
             self.assertEqual(await names.discover_airplay(self.hass), [])
             with (
                 patch.object(names.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)),
@@ -169,10 +157,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await names.discover_airplay(self.hass), [])
         browser = SimpleNamespace(async_cancel=AsyncMock())
         with (
-            patch.object(
-                names.zeroconf, "async_get_async_instance", AsyncMock(return_value=SimpleNamespace(zeroconf=0))
-            ),
-            patch.object(names, "AsyncServiceBrowser", return_value=browser),
+            empty_browse(browser),
             patch.object(names.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)),
             self.assertRaises(asyncio.CancelledError),
         ):
@@ -199,13 +184,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(module=module.__name__):
                 browser = StalledBrowser()
                 browser.release.clear()
-                with (
-                    patch.object(
-                        module.zeroconf, "async_get_async_instance", AsyncMock(return_value=SimpleNamespace(zeroconf=0))
-                    ),
-                    patch.object(module, "AsyncServiceBrowser", return_value=browser),
-                    patch.object(module, "DISCOVERY_WINDOW", 0),
-                ):
+                with empty_browse(browser):
                     await self.assert_close_survives_cancellation(browser, asyncio.create_task(browse(self.hass)))
 
     async def assert_close_survives_cancellation(self, browser, task):

@@ -13,6 +13,7 @@ from zeroconf import ServiceStateChange
 from custom_components.homepod_sensor_link import onboarding
 from custom_components.homepod_sensor_link.engine import SafetyFailure
 from custom_components.homepod_sensor_link.importer import parse_export
+from discovery_helpers import empty_browse, simulated_browse
 import test_onboarding_v2 as fixtures
 
 
@@ -117,15 +118,8 @@ class ActiveDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(onboarding, "controller_session", cached_session),
-            patch.object(
-                onboarding.zeroconf,
-                "async_get_async_instance",
-                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-            ),
-            patch.object(onboarding, "AsyncServiceBrowser", side_effect=start, create=True),
-            patch.object(onboarding, "AsyncServiceInfo", Info, create=True),
-            patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=description), create=True),
-            patch.object(onboarding, "DISCOVERY_WINDOW", 0, create=True),
+            simulated_browse(start, Info),
+            patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=description)),
         ):
             found = await onboarding.discover_devices(self.hass)
         self.assertEqual(len(found), 4)
@@ -174,15 +168,8 @@ class ActiveDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             )
 
         with (
-            patch.object(
-                onboarding.zeroconf,
-                "async_get_async_instance",
-                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-            ),
-            patch.object(onboarding, "AsyncServiceBrowser", side_effect=start),
-            patch.object(onboarding, "AsyncServiceInfo", Info),
+            simulated_browse(start, Info),
             patch.object(onboarding, "HomeKitService", SimpleNamespace(from_service_info=description)),
-            patch.object(onboarding, "DISCOVERY_WINDOW", 0),
         ):
             found = await onboarding.discover_devices(self.hass)
         self.assertEqual(set(found), {"disposable-homepod"})
@@ -192,12 +179,7 @@ class ActiveDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_browse_releases_listener_without_resolving(self):
         browser = SimpleNamespace(async_cancel=AsyncMock())
         with (
-            patch.object(
-                onboarding.zeroconf,
-                "async_get_async_instance",
-                AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-            ),
-            patch.object(onboarding, "AsyncServiceBrowser", return_value=browser),
+            empty_browse(browser),
             patch.object(onboarding.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)),
             self.assertRaises(asyncio.CancelledError),
         ):

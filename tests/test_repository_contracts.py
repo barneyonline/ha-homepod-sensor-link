@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import yaml
 
 from scripts.check_repository import check
+from scripts.run_tests import load_validation_config
 from scripts.validate_quality_scale import validate
 from custom_components.homepod_sensor_link.sensor import RecoveryStatus, PARALLEL_UPDATES
 
@@ -171,7 +172,7 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertTrue(upload["uses"].startswith("codecov/codecov-action@"))
         self.assertEqual(upload["with"]["token"], "${{ secrets.CODECOV_TOKEN }}")
         self.assertEqual(upload["with"]["slug"], "barneyonline/ha-homepod-sensor-link")
-        versions = json.loads((ROOT / "devtools/validation.json").read_text())["home_assistant"]
+        versions = load_validation_config()["home_assistant"]
         self.assertEqual(
             upload["with"]["files"].split(","), [f"coverage/{version}/coverage.xml" for version in versions]
         )
@@ -201,9 +202,28 @@ class RepositoryContractTests(unittest.TestCase):
                 self.assertEqual(warning["type"], "markdown")
                 self.assertRegex(warning["attributes"]["value"].lower(), r"(never|do not).*(keys|credentials)")
 
+    def test_quality_checks_use_the_pinned_home_assistant_images(self):
+        config = load_validation_config()
+        workflows = ROOT / ".github/workflows"
+        script = "scripts/validate_quality_scale.py"
+        core = f"ghcr.io/home-assistant/home-assistant:{config['home_assistant'][0]}"
+        quality = f"homepod-link-quality:{config['typing_ha']}"
+        for filename, expected in (
+            ("quality-scale.yml", [[core, script]]),
+            ("validate.yml", [[quality, script, "--require-complete"], [quality, script, "--require-release-ready"]]),
+        ):
+            with self.subTest(workflow=filename):
+                steps = yaml.safe_load((workflows / filename).read_text())["jobs"]["validate"]["steps"]
+                commands = [step.get("run", "").split() for step in steps]
+                checks = [command[command.index(script) - 1 :] for command in commands if script in command]
+                self.assertCountEqual(checks, expected)
+
     def test_deliberate_runtime_inventory_matches_hacs(self):
-        config = json.loads((ROOT / "devtools/validation.json").read_text())
-        self.assertEqual(config["home_assistant"], ["2026.11.0", "2026.12.0b2"])
+        config = load_validation_config()
+        self.assertEqual(config["home_assistant"], ["2026.12.0"])
+        minimum = json.loads((ROOT / "hacs.json").read_text())["homeassistant"]
+        self.assertEqual(minimum, config["home_assistant"][0])
+        self.assertEqual(config["typing_ha"], minimum)
         self.assertEqual(set(config["coverage"]), set(config["home_assistant"]))
         self.assertEqual(config["aiohomekit"], "4.0.1")
         for version in config["home_assistant"]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from .models import Target, Snapshot, PairingRow, Clock, SaveState, Backend
 from collections.abc import Awaitable, Callable, Collection
 
@@ -126,12 +126,24 @@ class DeviceState:
         return state
 
 
-def canonical(rows: list[PairingRow]) -> Counter[tuple[str, str, int]]:
+class PairingFingerprint(NamedTuple):
+    identifier: str
+    public_key: str
+    permissions: int
+
+    @classmethod
+    def from_pairing_fields(cls, identifier: str, public_key: str, permissions: int) -> PairingFingerprint:
+        """Normalise public key case only. Callers validate the pairing fields."""
+        return cls(identifier, public_key.lower(), permissions)
+
+
+def canonical(rows: list[PairingRow]) -> Counter[PairingFingerprint]:
     """Include identifier, public key and permission, preserving multiplicity."""
     try:
         if not isinstance(rows, list) or not rows:
             raise ValueError
         ids = set()
+        fingerprints: Counter[PairingFingerprint] = Counter()
         for row in rows:
             identifier, key, permission = row["pairingId"], row["publicKey"], row["permissions"]
             if (
@@ -144,7 +156,8 @@ def canonical(rows: list[PairingRow]) -> Counter[tuple[str, str, int]]:
             ):
                 raise ValueError
             ids.add(identifier)
-        return Counter((r["pairingId"], r["publicKey"].lower(), r["permissions"]) for r in rows)
+            fingerprints[PairingFingerprint.from_pairing_fields(identifier, key, permission)] += 1
+        return fingerprints
     except (KeyError, TypeError, AttributeError, ValueError):
         raise SafetyFailure("invalid_pairing_list") from None
 

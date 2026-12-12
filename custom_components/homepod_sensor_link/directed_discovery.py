@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from math import ceil
 import socket
-from string import ascii_lowercase, ascii_uppercase
 
 from zeroconf import BadTypeInNameException
 from zeroconf._dns import DNSAddress, DNSPointer, DNSQuestion, DNSRecord, DNSService, DNSText
@@ -13,7 +12,7 @@ from zeroconf._protocol.incoming import DNSIncoming
 from zeroconf._protocol.outgoing import DNSOutgoing
 from zeroconf.asyncio import AsyncServiceInfo
 
-from .resolution import resolve_all
+from .resolution import canonical_service_name, dns_name_key, resolve_all
 
 HAP_TYPE = "_hap._tcp.local."
 REPLY_TIMEOUT = 3
@@ -21,22 +20,10 @@ HOST_CONCURRENCY_LIMIT = 64
 DISCOVERY_TIMEOUT = 15
 MAX_REPLY_PACKETS = 64
 MAX_REPLY_RECORDS = 256
-_DNS_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 class _UnverifiableReply(Exception):
     """The reply stream is contradictory or exceeded its evidence budget."""
-
-
-def dns_name_key(name: str) -> str:
-    return name.translate(_DNS_CASE)
-
-
-def canonical_service_name(name: str, service_type: str) -> str:
-    """Normalize the service suffix without changing the display label."""
-    if dns_name_key(name).endswith("." + service_type):
-        return name[: -len(service_type)] + service_type
-    return name
 
 
 def _records_from_packet(packet: bytes, *, require_complete: bool = False) -> list[DNSRecord]:

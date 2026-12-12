@@ -7,12 +7,25 @@ from unittest.mock import AsyncMock, patch
 
 from zeroconf import ServiceStateChange
 
-from custom_components.homepod_sensor_link import names, onboarding
+from custom_components.homepod_sensor_link import names, onboarding, resolution
 from custom_components.homepod_sensor_link.resolution import RESOLVE_WORKERS, resolve_all
+from discovery_helpers import simulated_browse
 import test_onboarding_v2 as fixtures
 
 
 class ResolutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_browsed_services_normalise_only_the_suffix_and_ignore_timeouts(self):
+        zc = object()
+        for kind in (onboarding.HAP_TYPE, names.AIRPLAY_TYPE):
+            with self.subTest(kind=kind), patch.object(resolution, "AsyncServiceInfo") as service:
+                info = service.return_value
+                info.async_request = AsyncMock(side_effect=[True, False])
+                name = "Front Room." + kind.upper()
+                self.assertIs(await resolution.resolve_service(zc, kind, name), info)
+                service.assert_called_once_with(kind, "Front Room." + kind)
+                info.async_request.assert_awaited_once_with(zc, 3000)
+                self.assertIsNone(await resolution.resolve_service(zc, kind, name))
+
     async def test_empty_inventory_does_no_work(self):
         resolve = AsyncMock()
         self.assertEqual(await resolve_all([], resolve), [])
@@ -120,15 +133,8 @@ class DiscoveryResolutionTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                 with (
-                    patch.object(
-                        module.zeroconf,
-                        "async_get_async_instance",
-                        AsyncMock(return_value=SimpleNamespace(zeroconf=object())),
-                    ),
-                    patch.object(module, "AsyncServiceBrowser", side_effect=start),
-                    patch.object(module, "AsyncServiceInfo", Info),
+                    simulated_browse(start, Info),
                     patch.object(module, "HomeKitService", SimpleNamespace(from_service_info=description)),
-                    patch.object(module, "DISCOVERY_WINDOW", 0),
                 ):
                     result = await discover(self.hass)
                 if service_type == onboarding.HAP_TYPE:
