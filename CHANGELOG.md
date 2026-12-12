@@ -6,6 +6,28 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## v1.5.0 - 2026-12-12
+
+### 🚧 Breaking changes
+
 - HomePod Sensor Link now requires Home Assistant 2026.12.0 or newer. Upgrade Home Assistant before updating the integration.
 
 ### ✨ New features
@@ -19,16 +41,16 @@ All notable changes to this project will be documented in this file.
 - Finish interrupted device removals without blocking other HomePods on restart. Allow reachable devices to complete setup when an existing HomePod is offline.
 - Keep recovery settings consistent after a failed save. Explain when an outstanding pairing check must finish before disabling recovery.
 - Mark stale readings unavailable even when polling stalls, and recognise only standard HomeKit temperature and humidity characteristics.
-- Prompt for reauthentication on administrator permission denial, update diagnostics after manual checks, clear obsolete alerts and exclude expired attempts from the daily count.
+- Prompt for reauthentication on administrator permission denial, update diagnostics after manual checks, clear obsolete alerts and exclude expired attempts from the daily count. (#53)
 - Release completed discovery requests when a HomePod remains offline.
 
 ### 🔧 Improvements
 
-- None
+- Save verified HomePod name updates together to reduce storage writes during discovery. (#52)
 
 ### 🔄 Other changes
 
-- None
+- Consolidate discovery, pairing and recovery journal checks and update validation for Home Assistant 2026.12.0. (#54)
 
 ## v1.4.5 - 2026-12-11
 
