@@ -17,7 +17,7 @@
     "aiohomekit>=4.0.1"
   ],
   "single_config_entry": true,
-  "version": "1.4.5",
+  "version": "1.5.0",
   "zeroconf": [
     {
       "type": "_hap._tcp.local.",
