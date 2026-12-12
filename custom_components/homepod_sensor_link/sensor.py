@@ -123,6 +123,8 @@ class RecoveryStatus(DeviceSensor):
             return "removed"
         if record.get("cancelled"):
             return "setup_cancelled"
+        if self.coordinator.data.get(self.key, {}).get("blocked"):
+            return "blocked"
         if record["phase"] not in ("active", "verified"):
             return cast(str, record["phase"])
         return cast(str, self.coordinator.data[self.key]["status"])

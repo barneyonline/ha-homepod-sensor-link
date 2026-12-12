@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,22 @@ MAX_RECORDS = 64
 _ENDPOINT_FIELDS = frozenset(("AccessoryIP", "AccessoryIPs", "AccessoryPort"))
 
 
+def same_management_revision(current: object, original: object) -> bool:
+    """Only rename_many shares the original target across record replacements."""
+    return isinstance(current, dict) and isinstance(original, dict) and current["target"] is original["target"]
+
+
+def _paused(record: Record) -> Record:
+    # Invalidate open management forms even when pausing an already paused device.
+    paused = {**record, "target": dict(record["target"]), "cancelled": True}
+    paused.pop("authorised_boot", None)
+    return paused
+
+
+def _removal_digest(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 def _without_endpoint(target: Target) -> Target:
     pairing = target.get("pairing")
     if pairing is None:
@@ -34,6 +51,10 @@ def _without_endpoint(target: Target) -> Target:
 
 def _pairing_policy(target: Target) -> Target:
     return _without_endpoint({key: value for key, value in target.items() if key != "expected_pairings"})
+
+
+class JournalSyncError(OSError):
+    """The new journal is visible, but crash durability could not be confirmed."""
 
 
 def _write(config_dir: str, data: Data) -> None:
@@ -58,13 +79,21 @@ def _write(config_dir: str, data: Data) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, location.name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
+    except BaseException:
         try:
             os.unlink(temporary, dir_fd=directory)
         except FileNotFoundError:
             pass
-        os.close(directory)
+        finally:
+            os.close(directory)
+        raise
+    try:
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as error:
+        raise JournalSyncError("journal_sync_failed") from error
 
 
 def _load(config_dir: str) -> Data:
@@ -157,16 +186,22 @@ class Vault:
         # Writers replace vault-owned records rather than modifying them.
         return self.data["records"][key]
 
-    def activation_revision(self, key: str, verified: Record) -> object | None:
-        """Bind activation to the record used for the fresh report."""
+    def reconcile_revision(self, key: str, verified: Record) -> object | None:
+        """Retain the last authenticated endpoint and merge committed display metadata."""
         current = cast(dict[str, Record], self.data["records"]).get(key)
         if current is None or current == verified:
             return current
-        # Authentication may have learned a new endpoint. All other fields
-        # must still match the verified record, including reauth metadata.
-        expected = {**verified, "target": _without_endpoint(verified["target"])}
+        # A rename or successful credential check can commit before a flow
+        # is interrupted. Never relax comparisons of pins, policy or authority.
+        metadata: Data = {"name": current["name"]}
+        if verified.get("error") == "verification_failed" and current.get("error") is None:
+            metadata["error"] = None
+        expected = {**verified, **metadata, "target": _without_endpoint(verified["target"])}
         stored = {**current, "target": _without_endpoint(current["target"])}
-        return current if stored == expected else None
+        if stored != expected:
+            return None
+        verified.update(metadata)
+        return current
 
     def inspection_revision(self, key: str, original: object, target: Target) -> object:
         """Recognize pairing proof persisted by this inspection."""
@@ -214,8 +249,14 @@ class Vault:
     ) -> None:
         # Repeated cancellations must not release the vault lock while an
         # executor worker can still change the file.
-        cancellation = await async_drain_future(task)
-        task.result()
+        try:
+            cancellation = await async_drain_future(task)
+            task.result()
+        except JournalSyncError:
+            # A later save must not resurrect replaced credentials. Propagate
+            # the failure so no pairing write relies on an uncertain checkpoint.
+            self.data = data
+            raise
         self.data = data
         if index is not None:
             self._accessory_index = (data["records"], index)
@@ -250,7 +291,7 @@ class Vault:
     ) -> bool:
         async with self._exclusive_write():
             records = self.data["records"]
-            if revision is not None and records.get(key) != revision:
+            if revision is not None and records.get(key) is not revision:
                 return False
             if (
                 new_accessory
@@ -263,7 +304,11 @@ class Vault:
             if len(updated) > MAX_RECORDS:
                 raise SafetyFailure("inventory_capacity")
             index = self._index_after_put(key, record)
-            await self._commit({**self.data, "records": updated}, index)
+            data = {**self.data, "records": updated}
+            if "removals" in data:
+                data["removals"] = dict(data["removals"])
+                data["removals"].pop(_removal_digest(key), None)
+            await self._commit(data, index)
             return True
 
     async def checkpoint_pairing_target(self, target: Target, *, before_write: bool = False) -> Record:
@@ -357,9 +402,25 @@ class Vault:
             return index if key in index.get(identifier, ()) else None
         return {**index, identifier: [*index.get(identifier, ()), key]}
 
-    async def remove(self, key: str) -> None:
+    def recovery_attempts(self, key: str) -> list[float]:
+        return list(self.data["states"].get(key, {}).get("attempts", []))
+
+    def removal_committed(self, key: str, entry_id: str) -> bool:
+        """Recognise only this entry's explicit removal of a now absent key."""
+        digest = _removal_digest(key)
+        return key not in self.data["records"] and self.data.get("removals", {}).get(digest) == entry_id
+
+    async def remove(self, key: str, *, entry_id: str | None = None) -> None:
         async with self._exclusive_write():
-            data = deepcopy(self.data)
+            # Preserve the revisions of unrelated devices with open flows.
+            data = {**self.data, "records": dict(self.data["records"]), "states": dict(self.data["states"])}
+            if entry_id is not None and key in data["records"]:
+                # HA flushes config entries later. Keep enough receipts for an
+                # entire inventory without retaining any accessory data.
+                receipts = data["removals"] = dict(data.get("removals", {}))
+                receipts[_removal_digest(key)] = entry_id
+                if len(receipts) > MAX_RECORDS:
+                    del receipts[next(iter(receipts))]
             data["records"].pop(key, None)
             data["states"].pop(key, None)
             await self._commit(data)
@@ -403,18 +464,24 @@ class Vault:
                 self._unsaved_blocks.clear()
         return deepcopy(self.data["states"])
 
+    async def pause(self, key: str) -> None:
+        """Pause the latest record even when a credential update was queued first."""
+        async with self._exclusive_write():
+            records = self.data["records"]
+            if key not in records:
+                raise SafetyFailure("configured_inventory_changed")
+            await self._commit({**self.data, "records": {**records, key: _paused(records[key])}})
+
     async def pause_flow(self, flow_id: str) -> None:
         async with self._exclusive_write():
-            data = deepcopy(self.data)
-            changed = False
-            for record in data["records"].values():
+            records = self.data["records"]
+            changes = {}
+            for key, record in records.items():
                 if record.get("flow_id") == flow_id and record["phase"] != "active":
                     if not record.get("cancelled") or "authorised_boot" in record:
-                        changed = True
-                    record["cancelled"] = True
-                    record.pop("authorised_boot", None)
-            if changed:
-                await self._commit(data)
+                        changes[key] = _paused(record)
+            if changes:
+                await self._commit({**self.data, "records": {**records, **changes}})
 
     async def purge(self) -> None:
         async with self._exclusive_write():

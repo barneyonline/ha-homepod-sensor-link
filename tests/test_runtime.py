@@ -96,16 +96,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_storage_survives_restart_after_failed_repair(self):
         engine = self.runtime.engine
-        now = [0]
-        engine.clock, engine.started = lambda: now[0], 0
+        start = int(engine.clock()) - 600
+        now = [start]
+        engine.clock, engine.started = lambda: now[0], start
         self.runtime.backend.read_ha.side_effect = AuthenticationFailure()
         self.runtime.backend.restore_missing.side_effect = OSError()
-        for now[0] in (0, 300, 600):
+        for now[0] in (start, start + 300, start + 600):
             await engine.check_all()
         persisted = await self.runtime.store.async_load()
-        self.assertTrue(all(s["attempts"] == [600] for s in persisted.values()))
+        self.assertTrue(all(s["attempts"] == [start + 600] for s in persisted.values()))
         await self.runtime.initialize()
-        self.assertTrue(all(s.attempts == [600] for s in self.runtime.engine.states.values()))
+        self.assertTrue(all(s.attempts == [start + 600] for s in self.runtime.engine.states.values()))
 
     async def test_removing_integration_deletes_owned_secret_and_preserves_native_storage(self):
         secret = Path(self.directory.name) / KEY_FILE

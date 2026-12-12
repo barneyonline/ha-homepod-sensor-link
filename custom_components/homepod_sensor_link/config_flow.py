@@ -9,6 +9,7 @@ from .models import Data, ProvisioningBackend, Record
 from homeassistant.auth.models import User
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigFlowResult, UnknownEntry
 from homeassistant.core import CoreState
+from homeassistant.util import dt as dt_util
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
@@ -22,14 +23,22 @@ from homeassistant.helpers import selector
 
 from . import async_finish_removed_entry_cleanup
 from .backend import HomeKitBackend
+from .coordinator import RecoveryVerificationPending, Runtime
 from .credentials import DOMAIN, inventory_pins
 from .onboarding import discover_devices, controller_session
-from .provisioning import AccessoryPinRequired, prepare
+from .provisioning import (
+    AccessoryPinRequired,
+    CredentialAction,
+    VerifiedRecovery,
+    preserve_on_probe_failure,
+    prepare,
+    requires_reauth,
+)
 import uuid
 from .engine import SafetyFailure
 from .importer import CredentialExportError, parse_export
 from .ui import local_admin
-from .vault import async_drain_future, get_vault
+from .vault import JournalSyncError, async_drain_future, get_vault, same_management_revision
 
 
 def choices(options: dict[str, str], multiple: bool = False, *, dropdown: bool = False) -> selector.SelectSelector:
@@ -56,7 +65,10 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._task: asyncio.Task[list[str]]
         self._progress = False
         self._committed = False
-        self._force_validate = False
+        self._storage_sync_failed = False
+        self._action = CredentialAction.SETUP
+        self._verified_recovery: VerifiedRecovery | None = None
+        self._verified_checks: list[tuple[str, float]] = []
         self._owner: str | None = None
         self._imported: Data | None = None
         self._export_import = False
@@ -67,7 +79,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._selected: list[str] = []
         self._selected_keys: dict[str, str] = {}
         self._managed_device: str | None = None
-        self._transition_confirmed = False
+        self._managed_revision: object | None = None
 
     async def _access(self) -> User | None:
         user = local_admin(self.hass)
@@ -144,7 +156,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             selected = {
                 records[key]["target"]["accessory_id"].lower(): key
                 for key in current.data["device_keys"]
-                if records[key]["target"].get("recovery", True) or records[key]["phase"] == "needs_credentials"
+                if requires_reauth(records[key])
             }
             if not selected:
                 return self.async_abort(reason="reauth_not_required")
@@ -154,7 +166,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 identifier for identifier, key in selected.items() if records[key]["target"].get("recovery", True)
             ]
             self._discovered = {identifier: {"name": records[key]["name"]} for identifier, key in selected.items()}
-            self._force_validate = True
+            self._action = CredentialAction.REAUTH
             return await self.async_step_credentials()
 
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
@@ -209,7 +221,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     selected = {pending[key]["target"]["accessory_id"].lower(): key for key in keys}
                     if len(selected) == len(keys):
-                        self._transition_confirmed = True
+                        self._action = CredentialAction.TRANSITION
                         self._selected_keys = selected
                         self._selected = list(selected)
                         self._recovery_ids = []
@@ -554,7 +566,9 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _credentials_ready(self) -> ConfigFlowResult:
         step = self.cur_step
         self._discovery_hosts = cast(Data, self._imported).get("discovery_hosts", [])
-        if self._transition_confirmed or (self._selected_keys and self._discovery_hosts and not self._force_validate):
+        if self._action is CredentialAction.TRANSITION or (
+            self._selected_keys and self._discovery_hosts and self._action is not CredentialAction.REAUTH
+        ):
             try:
                 found = await discover_devices(self.hass, hosts=self._discovery_hosts)
             except Exception:
@@ -564,7 +578,7 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             for identifier in self._selected:
                 self._discovered[identifier].update(found.get(identifier, {}))
             return await self._begin()
-        if not self._force_validate and (self._discovery_hosts or not self._selected):
+        if self._action is not CredentialAction.REAUTH and (self._discovery_hosts or not self._selected):
             return await self.async_step_devices()
         return await self._begin()
 
@@ -585,6 +599,10 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return []
         finally:
             self._imported = None
+
+    def _stage_recovery(self, verified: VerifiedRecovery) -> None:
+        self._ensure_open()
+        self._verified_recovery = verified
 
     async def _prepare_devices(self) -> list[str]:
         results: list[str] = []
@@ -615,7 +633,12 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     revision = self._vault.revision_for_accessory(
                         identifier, preferred_keys=preferred_keys, required_key=required_key
                     )
+                    if self._managed_device is not None and not same_management_revision(
+                        revision, self._managed_revision
+                    ):
+                        continue
                     try:
+                        started = dt_util.utcnow().timestamp()
                         keys = await prepare(
                             self.hass,
                             self._vault,
@@ -625,14 +648,19 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             imported,
                             self._discovered,
                             flow_id=self.flow_id,
-                            force_validate=self._force_validate,
-                            preserve_recovery=self.context.get("source") == "reauth",
-                            transition_confirmed=self._transition_confirmed,
+                            action=self._action,
+                            stage_recovery=self._stage_recovery
+                            if self._action is CredentialAction.ENABLE_RECOVERY
+                            else None,
                             preferred_keys=preferred_keys,
                             required_key=required_key,
                             verified_only=partial,
                         )
+                        if self._action.credentials_only:
+                            self._verified_checks.extend((key, started) for key in keys)
                         results.extend(keys)
+                    except JournalSyncError:
+                        raise
                     except Exception as error:
                         if partial:
                             continue
@@ -642,6 +670,9 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             identifier, preferred_keys=preferred_keys, required_key=required_key
                         )
                         if previous != revision or (required_key is not None and previous is None):
+                            continue
+                        if self._managed_device is not None or preserve_on_probe_failure(previous, self._action):
+                            # A failed credential check is a flow result, not a change to a working device.
                             continue
                         target = {"entry_id": uuid.uuid4().hex, "accessory_id": identifier, "owned": True}
                         target["recovery"] = identifier in self._recovery_ids
@@ -661,6 +692,20 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         if await self._vault.put(key, record, revision=revision, new_accessory=previous is None):
                             results.append(key)
             return results
+        except JournalSyncError:
+            # The replacement is visible even though durability is uncertain.
+            # Leave new imports unattached and stop this flow's initial writes
+            # before refreshing any already configured devices.
+            self._storage_sync_failed = True
+            try:
+                await self._vault.pause_flow(self.flow_id)
+            except JournalSyncError:
+                # The pause itself is visible too. Report the original warning.
+                pass
+            runtime = getattr(self._current(), "runtime_data", None)
+            if runtime is not None and not runtime.stopped:
+                await runtime.accept_inventory(lambda saved: self._inventory_data(current, [], saved))
+            return []
         except Exception:
             return results
 
@@ -698,29 +743,31 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return False
         return True
 
-    def _verification_failed(self, keys: list[str], records: dict[str, Record], *, reauth: bool) -> bool:
+    def _verification_failures(self, keys: list[str], records: dict[str, Record], *, reauth: bool) -> set[str]:
         missed = set(self._selected_keys.values()).difference(keys)
         if reauth:
-            missed = {
-                key
-                for key in missed
-                if key in records
-                and (records[key]["target"].get("recovery", True) or records[key]["phase"] == "needs_credentials")
-            }
-        if not (self._transition_confirmed or reauth):
-            return False
-        return bool(missed) or any(
-            records[key]["phase"] in ("needs_credentials", "blocked")
-            or (self._transition_confirmed and records[key]["phase"] == "transition_required")
-            or records[key].get("error") == "verification_failed"
+            missed = {key for key in missed if key in records and requires_reauth(records[key])}
+        if self._managed_device is not None:
+            record = records[self._managed_device]
+            if record.get("cancelled") or record["target"].get("recovery", True) != bool(self._recovery_ids):
+                return {self._managed_device}
+        elif not (self._action is CredentialAction.TRANSITION or reauth):
+            return set()
+        return missed | {
+            key
             for key in keys
-        )
+            if records[key]["phase"] in ("needs_credentials", "blocked")
+            or (self._action is CredentialAction.TRANSITION and records[key]["phase"] == "transition_required")
+            or records[key].get("error") == "verification_failed"
+        }
 
     async def async_step_finish(self, user_input: Data | None = None) -> ConfigFlowResult:
         if not await self._access():
             return self.async_abort(reason="local_admin_required")
         self._ensure_open()
         keys = self._task.result()
+        if self._storage_sync_failed:
+            return self.async_abort(reason="storage_sync_failed")
         if not keys and not self._matched_existing_pins:
             return self.async_abort(reason="verification_failed")
         try:
@@ -740,17 +787,40 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if runtime is not None and runtime.stopped:
             runtime = None
         try:
+            verified, self._verified_recovery = self._verified_recovery, None
             if runtime is not None:
-                records = await runtime.accept_inventory(lambda saved: self._inventory_data(current, keys, saved))
+                records = await runtime.accept_inventory(
+                    lambda saved: self._inventory_data(current, keys, saved),
+                    recovery=verified,
+                    verified_checks=self._verified_checks,
+                )
+            elif verified is not None:
+                return self.async_abort(reason="runtime_unavailable")
             else:
                 records = self._vault.records()
                 data = self._inventory_data(current, keys, records)
-        except SafetyFailure:
+        except JournalSyncError:
+            self._committed = True
+            return self.async_abort(reason="storage_sync_failed")
+        except (SafetyFailure, OSError, ValueError):
             return self.async_abort(reason="verification_failed")
         self._committed = True
         if current:
-            reauth = self.context.get("source") == "reauth"
-            if self._verification_failed(keys, records, reauth=reauth):
+            reauth = self._action is CredentialAction.REAUTH
+            if reauth:
+                stale = {
+                    key
+                    for key, started in self._verified_checks
+                    if runtime is not None and runtime.audit.newer_failure(key, started)
+                }
+                keys = [key for key in keys if key not in stale]
+            failed = self._verification_failures(keys, records, reauth=reauth)
+            if failed:
+                if reauth and set(keys) - failed:
+                    names = sorted(records[key]["name"] for key in failed)
+                    return self.async_abort(
+                        reason="reauth_partial", description_placeholders={"devices": ", ".join(names)}
+                    )
                 return self.async_abort(reason="verification_failed")
             if runtime is not None:
                 return self.async_abort(reason="reauth_successful" if reauth else "reconfigure_successful")
@@ -786,17 +856,26 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    async def async_step_manage_actions(self, user_input: Data | None = None) -> ConfigFlowResult:
-        """Offer actions for the selected device's current recovery policy."""
+    async def _managed_selection(self) -> tuple[ConfigEntry, Runtime, str] | ConfigFlowResult:
+        """Recheck the owner, runtime and selected device at every management step."""
         if not await self._access():
             return self.async_abort(reason="local_admin_required")
         current = self._current()
         runtime = getattr(current, "runtime_data", None)
         if not runtime or runtime.stopped:
             return self.async_abort(reason="runtime_unavailable")
+        entry = cast(ConfigEntry, current)
         key = self._managed_device
-        if key not in cast(ConfigEntry, current).data["device_keys"] or key not in runtime.records:
+        if key is None or key not in entry.data["device_keys"] or key not in runtime.records:
             return self.async_abort(reason="invalid_selection")
+        return entry, runtime, key
+
+    async def async_step_manage_actions(self, user_input: Data | None = None) -> ConfigFlowResult:
+        """Offer actions for the selected device's current recovery policy."""
+        selected = await self._managed_selection()
+        if not isinstance(selected, tuple):
+            return selected
+        _, runtime, key = selected
         record = runtime.records[key]
         return self.async_show_menu(
             step_id="manage_actions",
@@ -829,15 +908,10 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _confirm_manage_action(self, action: str, user_input: Data | None) -> ConfigFlowResult:
         """Review an action before dispatching through the existing runtime safeguards."""
-        if not await self._access():
-            return self.async_abort(reason="local_admin_required")
-        current = self._current()
-        runtime = getattr(current, "runtime_data", None)
-        if not runtime or runtime.stopped:
-            return self.async_abort(reason="runtime_unavailable")
-        key = self._managed_device
-        if key not in cast(ConfigEntry, current).data["device_keys"] or key not in runtime.records:
-            return self.async_abort(reason="invalid_selection")
+        selected = await self._managed_selection()
+        if not isinstance(selected, tuple):
+            return selected
+        current, runtime, key = selected
         record = runtime.records[key]
         if record["phase"] == "transition_required" and action != "remove":
             return self.async_abort(reason="explicit_transition_required")
@@ -848,8 +922,16 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "confirm_removal"
         elif user_input is not None:
             try:
+                # A cancelled credential flow may have saved and paused a
+                # connection while the live menu still shows a placeholder.
+                if action == "resume" and record["phase"] == "needs_credentials":
+                    saved = self._vault.record(key)
+                    if saved.get("cancelled") and saved["phase"] != "needs_credentials":
+                        await runtime.accept_inventory(lambda records: self._inventory_data(current, [], records))
+                        record = runtime.records[key]
                 needs_import = action == "resume" and record["phase"] == "needs_credentials"
-                if action == "resume" and record["phase"] == "blocked":
+                if action == "resume" and runtime.is_blocked(key):
+                    needs_import = False
                     errors["base"] = "safety_blocked"
                 elif action == "remove":
                     await runtime.remove_device(key)
@@ -864,9 +946,11 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     needs_import = not await runtime.set_recovery(key, True)
                 if needs_import:
+                    self._managed_revision = self._vault.record_revision(key)
+                    self._action = CredentialAction.RESUME if action == "resume" else CredentialAction.ENABLE_RECOVERY
                     identifier = record["target"]["accessory_id"].lower()
                     self._selected = [identifier]
-                    self._selected_keys = {identifier: cast(str, key)}
+                    self._selected_keys = {identifier: key}
                     self._recovery_ids = (
                         [identifier] if action == "recovery_on" or record["target"].get("recovery", True) else []
                     )
@@ -875,6 +959,10 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self.async_step_credentials()
                 if not errors:
                     return self.async_abort(reason="device_updated")
+            except JournalSyncError:
+                return self.async_abort(reason="storage_sync_failed")
+            except RecoveryVerificationPending:
+                errors["base"] = "recovery_verification_pending"
             except Exception:
                 errors["base"] = "device_action_failed"
         return self.async_show_form(
@@ -888,6 +976,8 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def async_remove(self) -> None:
         self._removed = True
+        self._managed_revision = None
+        self._verified_recovery = None
         self._imported = None
         self._discovery_hosts = []
         if not self._committed and hasattr(self, "_vault"):

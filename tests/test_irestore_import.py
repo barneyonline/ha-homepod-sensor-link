@@ -598,12 +598,18 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
     flow = flow_fixtures.FlowLifecycleTests.flow
 
     def loaded_runtime(self, entry, records):
-        async def accept_inventory(build):
+        async def accept_inventory(build, *, recovery=None, verified_checks=()):
+            self.assertIsNone(recovery)
             saved = self.vault.records()
             self.hass.config_entries.async_update_entry(entry, data=build(saved))
             return saved
 
-        return SimpleNamespace(stopped=False, records=records, accept_inventory=AsyncMock(side_effect=accept_inventory))
+        return SimpleNamespace(
+            stopped=False,
+            records=records,
+            is_blocked=lambda key: False,
+            accept_inventory=AsyncMock(side_effect=accept_inventory),
+        )
 
     async def test_large_paste_parses_off_loop_before_continuing_the_flow(self):
         loop = asyncio.get_running_loop()
@@ -878,7 +884,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         async with self.flow_environment():
             for shutdown in (False, True):
                 flow = self.flow()
-                flow._transition_confirmed = True
+                flow._action = config_flow.CredentialAction.TRANSITION
                 flow.cur_step = flow.async_show_form(step_id="credential_export")
                 current = flow.async_show_form(step_id="policy")
                 content = json.dumps(dump(self.source, self.accessory))
@@ -1072,7 +1078,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
 
         async with self.flow_environment():
             flow = self.flow()
-            flow._transition_confirmed = True
+            flow._action = config_flow.CredentialAction.TRANSITION
             with patch.object(config_flow, "discover_devices", side_effect=discover):
                 submission = asyncio.create_task(
                     flow.async_step_credential_export(
@@ -1215,7 +1221,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
             backend.restore_missing.assert_not_called()
 
             self.hass.config_entries._entries[config.entry_id] = config
-            config.runtime_data = SimpleNamespace(stopped=False, records=records)
+            config.runtime_data = self.loaded_runtime(config, records)
             manage_flow = self.flow("reconfigure", config)
             await manage_flow.async_step_manage({"device": key})
             form = await manage_flow.async_step_manage_resume()
@@ -1756,7 +1762,7 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         record["target"].pop("source")
         record.pop("source_pin")
         await self.vault.put(self.key, record)
-        await self.provisioner.cancel(self.key)
+        await self.vault.pause(self.key)
         saved = self.vault.records()
         entry = fixtures.entry({"device_keys": [self.key]})
         entry.runtime_data = self.loaded_runtime(entry, saved)

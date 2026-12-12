@@ -255,7 +255,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_cancellation_stops_all_probes_until_resume(self):
         await self.vault.put(self.key, self.record)
-        await self.provisioner.cancel(self.key)
+        await self.vault.pause(self.key)
         await self.provisioner.inspect(self.key)
         self.backend.read_ha.assert_not_called()
         self.backend.read_ha.side_effect = None
@@ -776,7 +776,8 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         await self.vault.put(self.key, runtime.records[self.key])
         entered, exited = asyncio.Event(), asyncio.Event()
 
-        async def pending(_key):
+        async def pending(_key, *, resume=False):
+            self.assertFalse(resume)
             try:
                 entered.set()
                 await asyncio.Event().wait()
@@ -836,7 +837,8 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
     async def test_credentials_and_recovery_history_share_one_atomic_store(self):
         config, runtime = await self.make_runtime()
         state = runtime.engine.states[self.key]
-        state.attempts = [600]
+        attempted_at = runtime.engine.clock()
+        state.attempts = [attempted_at]
         state.repairs = 3
         state.blocked = True
         state.publication_pending = True
@@ -844,13 +846,13 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         await runtime.save_state(runtime.engine.snapshot())
         data = json.loads((Path(self.directory.name) / DATA_FILE).read_text())
         self.assertIn(self.key, data["records"])
-        self.assertEqual(data["states"][self.key]["attempts"], [600])
+        self.assertEqual(data["states"][self.key]["attempts"], [attempted_at])
         await runtime.stop()
         restarted = Runtime(self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault)
         restarted.backend = self.backend
         await restarted.initialize()
         restored = restarted.engine.states[self.key]
-        self.assertEqual((restored.repairs, restored.attempts), (3, [600]))
+        self.assertEqual((restored.repairs, restored.attempts), (3, [attempted_at]))
         self.assertTrue(restored.blocked)
         self.assertTrue(restored.publication_pending)
         self.assertEqual(restored.publication_attempts, [900])

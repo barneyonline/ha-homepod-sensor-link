@@ -346,7 +346,8 @@ class RuntimeWatchdogTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(watchdog_module.persistent_notification, "async_dismiss") as dismiss:
             await async_remove_entry(self.hass, self.config)
         self.assertIsNone(self.issue())
-        dismiss.assert_called_with(self.hass, self.watchdog.notification_id)
+        dismiss.assert_any_call(self.hass, self.watchdog.notification_id)
+        dismiss.assert_any_call(self.hass, DOMAIN + "_access_" + self.key)
 
     async def test_invalid_persisted_completion_is_rejected(self):
         with self.assertRaises(SafetyFailure):

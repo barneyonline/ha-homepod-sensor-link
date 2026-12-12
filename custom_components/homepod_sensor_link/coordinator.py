@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, cast
 from .repairs import create_issue
 from .models import Data, Target, Record, Snapshot, Readings, Backend, ProvisioningBackend
-from collections.abc import Callable, Awaitable
+from collections.abc import Callable, Awaitable, Sequence
 from functools import partial
 from time import monotonic
 from homeassistant.core import HomeAssistant
@@ -37,14 +37,15 @@ from homeassistant.util import dt as dt_util
 from .backend import HomeKitBackend
 from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
-from .engine import INTERVAL, RecoveryEngine, SafetyFailure, AuthenticationFailure, DeviceState
-from .provisioning import Provisioner, boot_id
-from .vault import Vault, VaultStates, async_drain_future
+from .engine import INTERVAL, RecoveryEngine, SafetyFailure, AuthenticationFailure, DeviceState, recent_attempts
+from .provisioning import Provisioner, VerifiedRecovery, boot_id, has_sensor_access
+from .vault import JournalSyncError, Vault, VaultStates, async_drain_future, same_management_revision
 from .watchdog import HeartbeatWatchdog
 
 _LOGGER = logging.getLogger(__name__)
 OWNER = DOMAIN + ".owner"
 STARTUP_SAMPLE_MAX_AGE = 30
+READING_LIFETIME = 2 * INTERVAL
 
 
 type HomePodConfigEntry = ConfigEntry[Runtime]
@@ -63,12 +64,41 @@ class _StartupHandoff:
     ready: asyncio.Future[None]
 
 
+class RecoveryVerificationPending(SafetyFailure):
+    """An unresolved pairing checkpoint still needs the administrator."""
+
+
 def conflicting_recovery(hass: HomeAssistant) -> bool:
     # Conflict detection only: no legacy import, compatibility engine or migration.
     return any(
         e.disabled_by is None or e.state.value == "loaded"
         for e in hass.config_entries.async_entries("homepod_recovery")
     )
+
+
+def _validate_record(record: Record) -> None:
+    """Apply the same identity checks whenever a stored record enters polling."""
+    if (
+        type(record["target"].get("recovery", True)) is not bool
+        or type(record.get("cancelled", False)) is not bool
+        or type(record.get("commissioned", False)) is not bool
+    ):
+        raise SafetyFailure("invalid_persisted_policy")
+    target = record["target"]
+    if record["phase"] in ("needs_credentials", "transition_required"):
+        return
+    try:
+        validate_target(target, record.get("source_pin"))
+        if target.get("recovery", True) and has_sensor_access(record) and "source" not in target:
+            raise ValueError
+    except Exception:
+        # Invalid devices are isolated; no mutation can run for them.
+        record.update(phase="blocked", error="identity_validation_failed")
+
+
+def _commissioned(record: Record) -> bool:
+    """Active devices from older inventories may lack the explicit flag."""
+    return record["phase"] == "active" or record.get("commissioned") is True
 
 
 def _ready_for_initial_check(record: Record) -> bool:
@@ -107,9 +137,55 @@ def remove_owned_registry(hass: HomeAssistant, entry_id: str, key: str) -> None:
             devices.async_remove_device(device.id)
 
 
+def _clear_administrator_alert(hass: HomeAssistant, key: str) -> None:
+    ir.async_delete_issue(hass, DOMAIN, "administrator_" + key)
+    persistent_notification.async_dismiss(hass, DOMAIN + "_access_" + key)
+
+
 def clear_device_issues(hass: HomeAssistant, key: str) -> None:
-    for prefix in ("access_", "administrator_"):
-        ir.async_delete_issue(hass, DOMAIN, prefix + key)
+    _clear_administrator_alert(hass, key)
+    ir.async_delete_issue(hass, DOMAIN, "access_" + key)
+    for suffix in (key, key + "_recovered"):
+        persistent_notification.async_dismiss(hass, DOMAIN + "_" + suffix)
+
+
+def forget_devices(hass: HomeAssistant, entry: HomePodConfigEntry, removed: set[str]) -> None:
+    """Finish a committed deletion, including after an interrupted HA save."""
+    hass.config_entries.async_update_entry(
+        entry,
+        data={
+            **entry.data,
+            "device_keys": [key for key in entry.data["device_keys"] if key not in removed],
+            "pins": {k: v for k, v in entry.data.get("pins", {}).items() if k not in removed},
+            "admin_pins": {k: v for k, v in entry.data.get("admin_pins", {}).items() if k not in removed},
+        },
+    )
+    for key in removed:
+        remove_owned_registry(hass, entry.entry_id, key)
+        clear_device_issues(hass, key)
+
+
+type DeferredError = asyncio.CancelledError | JournalSyncError
+
+
+async def _complete_write(
+    write: Awaitable[bool | None], visible: Callable[[], bool]
+) -> tuple[bool, DeferredError | None]:
+    """Let callers reconcile a visible change before propagating a late failure."""
+    try:
+        return await write is not False, None
+    except (asyncio.CancelledError, JournalSyncError) as error:
+        if not visible():
+            raise
+        return True, error
+
+
+async def delete_credentials(vault: Vault, key: str, entry_id: str) -> DeferredError | None:
+    """Finish cleanup before propagating failures after journal replacement."""
+    _, deferred_error = await _complete_write(
+        vault.remove(key, entry_id=entry_id), lambda: vault.removal_committed(key, entry_id)
+    )
+    return deferred_error
 
 
 class Runtime:
@@ -129,6 +205,7 @@ class Runtime:
         )
         self.notifications: dict[str, tuple[Any, ...]] = {}
         self.readings: dict[str, tuple[datetime, Readings]] = {}
+        self._expiry: dict[str, asyncio.TimerHandle] = {}
         self.entities: dict[str, dict[str, str]] = {}
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
         self.pending_tasks: dict[str, asyncio.Task[None]] = {}
@@ -180,25 +257,7 @@ class Runtime:
                     "last_checked": record.get("last_onboarding_attempt"),
                 }
             )
-            if (
-                type(record["target"].get("recovery", True)) is not bool
-                or type(record.get("cancelled", False)) is not bool
-            ):
-                raise SafetyFailure("invalid_persisted_policy")
-            target = record["target"]
-            if record["phase"] in ("needs_credentials", "transition_required"):
-                continue
-            try:
-                validate_target(target, record.get("source_pin"))
-                if (
-                    target.get("recovery", True)
-                    and record["phase"] in ("active", "verified")
-                    and "source" not in target
-                ):
-                    raise ValueError
-            except Exception:
-                # Invalid devices are isolated; no mutation can run for them.
-                record.update(phase="blocked", error="identity_validation_failed")
+            _validate_record(record)
         self.engine = RecoveryEngine(
             self.targets,
             Backend(self.backend.read_ha, self.backend.restore_missing),
@@ -211,6 +270,9 @@ class Runtime:
             automatic_recovery=True,
             is_active=lambda: not self.stopped and not self.setup_pending and not conflicting_recovery(self.hass),
             check_completed=self.watchdog.completed,
+            # Verified sensors can publish while setup is unfinished. Only
+            # commissioned controllers qualify for automatic pairing writes.
+            can_repair=lambda key: _commissioned(self.records[key]),
         )
         self.backend.write_allowed = self.engine.is_active
         if self.vault:
@@ -226,7 +288,12 @@ class Runtime:
             self.backend.pairing_present,
         )
         self.audit = RecoveryAudit(
-            self.engine, operations, self.save_state, self.notify_access, lambda: dt_util.utcnow().timestamp()
+            self.engine,
+            operations,
+            self.save_state,
+            self.notify_access,
+            lambda: dt_util.utcnow().timestamp(),
+            publish_audit=self._publish_inventory,
         )
         self.provisioner = Provisioner(
             cast(Vault, self.vault),
@@ -264,30 +331,45 @@ class Runtime:
             ir.async_delete_issue(self.hass, DOMAIN, "controller_transition")
         self.targets = [r["target"] for r in self.records.values()]
         self.engine.targets = [
-            r["target"]
-            for r in self.records.values()
-            if r["phase"] in ("active", "verified") and not r.get("cancelled")
+            r["target"] for r in self.records.values() if has_sensor_access(r) and not r.get("cancelled")
         ]
+        now = self.engine.clock()
         for key, record in self.records.items():
             state = self.engine.states.setdefault(key, DeviceState())
-            state.attempts = sorted(set(state.attempts + record.get("onboarding_attempts", [])))
+            state.attempts = recent_attempts(now, state.attempts, record.get("onboarding_attempts", []))
         self.watchdog.check()
 
-    async def accept_inventory(self, data: Data | Callable[[dict[str, Record]], Data]) -> dict[str, Record]:
+    async def accept_inventory(
+        self,
+        data: Data | Callable[[dict[str, Record]], Data],
+        *,
+        recovery: VerifiedRecovery | None = None,
+        verified_checks: Sequence[tuple[str, float]] = (),
+    ) -> dict[str, Record]:
         """Accept guided per-device results without unloading healthy peers."""
         async with self.engine.lock:
             if self.stopped:
                 raise SafetyFailure("runtime_stopped")
-            records = cast(Vault, self.vault).records()
+            vault = cast(Vault, self.vault)
+            records = vault.records()
+            if recovery is not None:
+                device = recovery.record["target"]["entry_id"]
+                if device not in records or not same_management_revision(
+                    vault.record_revision(device), recovery.revision
+                ):
+                    raise SafetyFailure("configured_inventory_changed")
+                recovery.record["name"] = records[device]["name"]
+                records[device] = recovery.record
             if callable(data):
                 data = data(records)
             selected = {key: records[key] for key in data["device_keys"]}
             for key, record in selected.items():
-                if record["phase"] not in ("needs_credentials", "transition_required"):
-                    try:
-                        validate_target(record["target"], record.get("source_pin"))
-                    except SafetyFailure:
-                        record.update(phase="blocked", error="identity_validation_failed")
+                _validate_record(record)
+            deferred_error = None
+            if recovery is not None:
+                if recovery.record["phase"] == "blocked":
+                    raise SafetyFailure("safety_blocked")
+                deferred_error = await self._commit_policy(device, recovery.record, vault.record_revision(device))
             new_prepared_keys = {
                 key
                 for key, record in selected.items()
@@ -296,7 +378,15 @@ class Runtime:
             self.records = selected
             self.hass.config_entries.async_update_entry(self.entry, data=data)
             self.sync_targets()
-        self._publish_inventory()
+            await self._publish_verified_checks(
+                [
+                    (selected[key]["target"], started)
+                    for key, started in verified_checks
+                    if selected[key]["phase"] != "blocked"
+                    and selected[key]["target"].get("recovery", True)
+                    and not selected[key].get("cancelled")
+                ]
+            )
         if new_prepared_keys:
             self.entry.async_create_background_task(
                 self.hass,
@@ -304,7 +394,19 @@ class Runtime:
                 "HomePod Sensor Link initial sensor check",
                 eager_start=False,
             )
+        if deferred_error is not None:
+            raise deferred_error
         return selected
+
+    async def _publish_verified_checks(self, checks: Sequence[tuple[Target, float]]) -> None:
+        try:
+            await self.audit.accept_verified(checks)
+        except (SafetyFailure, OSError, ValueError):
+            # The policy is already durable. A diagnostic save can be retried
+            # by the next poll without misreporting the policy change as failed.
+            self._report_check_failure()
+        finally:
+            self._publish_inventory()
 
     def _publish_inventory(self) -> None:
         # Inventory changes are not full polls and must not reset their interval or health.
@@ -324,15 +426,28 @@ class Runtime:
     def publish(self, target: Target, values: Readings) -> None:
         key = target["entry_id"]
         self.readings[key] = (dt_util.utcnow(), values)
+        self._cancel_expiry(key)
+        self._expiry[key] = self.hass.loop.call_later(READING_LIFETIME, self._expire_reading, key)
         # Report this device synchronously before verify_publication checks HA's
         # last_reported timestamps. The final coordinator update publishes
         # health/inventory once, without an inventory-wide broadcast per read.
+        self._report_measurements(key)
+
+    def _cancel_expiry(self, key: str) -> None:
+        if timer := self._expiry.pop(key, None):
+            timer.cancel()
+
+    def _expire_reading(self, key: str) -> None:
+        # This must run even when a poll is stalled holding the engine lock.
+        self._expiry.pop(key)
+        self.readings.pop(key)
         self._report_measurements(key)
 
     def discard_startup_readings(self) -> None:
         keys = tuple(self.readings)
         self.readings.clear()
         for key in keys:
+            self._cancel_expiry(key)
             self._report_measurements(key)
 
     def _report_measurements(self, key: str) -> None:
@@ -341,7 +456,7 @@ class Runtime:
 
     def fresh_reading(self, key: str) -> tuple[datetime, Readings] | None:
         sample = self.readings.get(key)
-        if sample is not None and 0 <= (dt_util.utcnow() - sample[0]).total_seconds() <= 2 * INTERVAL:
+        if sample is not None and 0 <= (dt_util.utcnow() - sample[0]).total_seconds() < READING_LIFETIME:
             return sample
         return None
 
@@ -452,7 +567,18 @@ class Runtime:
             try:
                 try:
                     async with asyncio.TaskGroup() as group:
-                        probes = [group.create_task(probe(target), eager_start=False) for target in self.engine.targets]
+                        targets = list(self.engine.targets)
+                        if targets:
+                            # An offline active device must not keep reachable
+                            # peers from completing their interrupted setup.
+                            targets.extend(
+                                record["target"]
+                                for key, record in self.records.items()
+                                if record["phase"] in ("prepared", "write_uncertain", "accepted")
+                                and not record.get("cancelled")
+                                and not self.is_blocked(key)
+                            )
+                        probes = [group.create_task(probe(target), eager_start=False) for target in targets]
                         # Observe cancelled probes immediately and let TaskGroup
                         # alone cancel and drain peers, even if shutdown overlaps unload.
                         results = [task.result() async for task in asyncio.as_completed(probes)]
@@ -503,7 +629,7 @@ class Runtime:
     async def finish_publication(self, key: str) -> bool:
         record = self.records[key]
         vault = cast(Vault, self.vault)
-        revision = vault.activation_revision(key, record)
+        revision = vault.reconcile_revision(key, record)
         if revision is None:
             return False
         target = record["target"]
@@ -514,23 +640,18 @@ class Runtime:
         discard_source = not target.get("recovery", True)
         if discard_source:
             active["target"].pop("source", None)
-        cancellation = None
-        try:
-            if not await vault.checkpoint(
-                key, active, revision=revision, can_commit=partial(self._can_activate, target)
-            ):
-                return False
-        except asyncio.CancelledError as error:
-            # A cancelled vault write can still commit while its executor drains.
-            if vault.record(key) != active:
-                raise
-            cancellation = error
+        committed, deferred_error = await _complete_write(
+            vault.checkpoint(key, active, revision=revision, can_commit=partial(self._can_activate, target)),
+            lambda: vault.record(key) == active,
+        )
+        if not committed:
+            return False
         # The polling and inventory lists still reference this target.
         if discard_source:
             target.pop("source", None)
         record.update(fields)
-        if cancellation is not None:
-            raise cancellation
+        if deferred_error is not None:
+            raise deferred_error
         return True
 
     async def update(self) -> Snapshot:
@@ -615,7 +736,11 @@ class Runtime:
                     group.create_task(check(partial(self.engine.check_target, target)))
                 async with asyncio.TaskGroup() as inspections:
                     for key, record in records.items():
-                        if record["phase"] not in ("active", "transition_required") and record["target"].get("owned"):
+                        if (
+                            record["phase"] not in ("active", "transition_required")
+                            and record["target"].get("owned")
+                            and not self.is_blocked(key)
+                        ):
                             inspections.create_task(check(partial(inspect, key)))
                 # Release the queued activation batch after the pending reads
                 # have reported, independently of active peers.
@@ -643,11 +768,18 @@ class Runtime:
             verified_reports=recent_reports,
         )
 
+    async def _inspect_device(self, key: str, *, resume: bool = False) -> tuple[Record, Readings | None]:
+        try:
+            return await self.provisioner.inspect(key, resume=resume)
+        except (asyncio.CancelledError, JournalSyncError):
+            self._reload_device(key)
+            raise
+
     async def inspect_pending(self, key: str, *, on_report: Callable[[], None] | None = None) -> bool:
         """Inspect and report a device, returning false if it was interrupted."""
 
         async def inspect_and_report() -> None:
-            record, values = await self.provisioner.inspect(key)
+            record, values = await self._inspect_device(key)
             self.records[key] = record
             if values:
                 self.publish(record["target"], values)
@@ -680,12 +812,12 @@ class Runtime:
         return [
             {
                 "device": index,
-                **state.public(),
+                **state,
                 "onboarding": self.records[key]["phase"],
                 "onboarding_error": self.records[key].get("error"),
                 "automatic_recovery": self.records[key]["target"].get("recovery", True),
             }
-            for index, (key, state) in enumerate(self.engine.states.items(), 1)
+            for index, (key, state) in enumerate(self.engine.snapshot().items(), 1)
             if key in self.records
         ]
 
@@ -717,26 +849,32 @@ class Runtime:
         await self.read_target(target)
         await self.verify_publication(target)
 
+    def is_blocked(self, key: str) -> bool:
+        return self.records[key]["phase"] == "blocked" or self.engine.states[key].blocked
+
     async def resume_device(self, key: str) -> None:
         if conflicting_recovery(self.hass):
             raise SafetyFailure("competing_recovery")
         async with self.engine.lock:
+            if self.is_blocked(key):
+                raise SafetyFailure("safety_blocked")
             if self.records[key]["phase"] == "transition_required":
                 raise SafetyFailure("explicit_transition_required")
-            if self.records[key]["phase"] == "active" or self.records[key].get("commissioned"):
-                record = self.records[key]
-                record["cancelled"] = False
-                await cast(Vault, self.vault).put(key, record)
-                self.sync_targets()
-                self.coordinator.async_set_updated_data(self.engine.snapshot())
+            if _commissioned(self.records[key]):
+                revision = self._policy_revision(key)
+                await self._save_policy(key, {**self.records[key], "cancelled": False}, revision)
                 return
-            record, values = await self.provisioner.inspect(key, resume=True)
+            record, values = await self._inspect_device(key, resume=True)
             self.records[key] = record
-            if values:
-                self.publish(record["target"], values)
-                await self.finish_publication(key)
-            self.sync_targets()
-        self.coordinator.async_set_updated_data(self.engine.snapshot())
+            try:
+                if values:
+                    self.publish(record["target"], values)
+                    await self.finish_publication(key)
+            finally:
+                # Activation can commit before cancellation reaches the caller.
+                # Merge Resume reservations before another poll gets the lock.
+                self.sync_targets()
+                self._publish_inventory()
 
     async def cancel_device(self, key: str) -> None:
         task = self.pending_tasks.get(key)
@@ -744,26 +882,70 @@ class Runtime:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         async with self.engine.lock:
-            await self.provisioner.cancel(key)
-            self.records[key] = cast(Vault, self.vault).record(key)
-            self.sync_targets()
-        self.coordinator.async_set_updated_data(self.engine.snapshot())
+            if key in self.records:
+                try:
+                    await cast(Vault, self.vault).pause(key)
+                finally:
+                    self._reload_device(key)
+
+    def _reload_device(self, key: str) -> None:
+        """An interrupted operation may already have committed a reservation or pause."""
+        record = cast(Vault, self.vault).record(key)
+        _validate_record(record)
+        self.records[key] = record
+        self.sync_targets()
+        self._publish_inventory()
+
+    def _policy_revision(self, key: str) -> object:
+        revision = cast(Vault, self.vault).reconcile_revision(key, self.records[key])
+        if revision is None:
+            raise SafetyFailure("configured_inventory_changed")
+        return revision
 
     async def set_recovery(self, key: str, enabled: bool) -> bool:
         async with self.engine.lock:
-            record = self.records[key]
-            if record["phase"] == "transition_required":
+            current = self.records[key]
+            if current["phase"] == "transition_required":
                 raise SafetyFailure("explicit_transition_required")
-            if enabled and "source" not in record["target"]:
+            if enabled and "source" not in current["target"]:
                 return False
+            revision = self._policy_revision(key)
+            record = deepcopy(current)
             if enabled:
                 await self.backend.inspect_recovery(record["target"])
             record["target"]["recovery"] = enabled
-            if not enabled and record["phase"] == "active":
+            if not enabled and _commissioned(record):
+                if record["target"].get("expected_pairings"):
+                    raise RecoveryVerificationPending()
                 record["target"].pop("source", None)
-            await cast(Vault, self.vault).put(key, record)
-            self.sync_targets()
+            await self._save_policy(key, record, revision, verified=enabled)
         return True
+
+    async def _commit_policy(self, key: str, record: Record, revision: object) -> DeferredError | None:
+        vault = cast(Vault, self.vault)
+        committed, deferred_error = await _complete_write(
+            vault.put(key, record, revision=revision), lambda: vault.record(key) == record
+        )
+        if not committed:
+            raise SafetyFailure("configured_inventory_changed")
+        return deferred_error
+
+    async def _save_policy(self, key: str, record: Record, revision: object, *, verified: bool = False) -> None:
+        deferred_error = await self._commit_policy(key, record, revision)
+        # Keep references held by the engine and polling inventory in sync.
+        current = self.records[key]
+        target = current["target"]
+        if target is not record["target"]:
+            target.clear()
+            target.update(record["target"])
+        current.update(record, target=target)
+        if not target.get("recovery", True):
+            self.notifications.pop("access_" + key, None)
+            _clear_administrator_alert(self.hass, key)
+        self.sync_targets()
+        await self._publish_verified_checks([(target, dt_util.utcnow().timestamp())] if verified else [])
+        if deferred_error is not None:
+            raise deferred_error
 
     async def remove_device(self, key: str) -> None:
         task = self.pending_tasks.get(key)
@@ -775,29 +957,21 @@ class Runtime:
                 return
             # Keep the configured device retryable if protected-file removal
             # fails. Only forget live state after its credentials are deleted.
-            await cast(Vault, self.vault).remove(key)
+            deferred_error = await delete_credentials(cast(Vault, self.vault), key, self.entry.entry_id)
             self.records.pop(key)
             self.engine.states.pop(key, None)
+            self._cancel_expiry(key)
             self.readings.pop(key, None)
             self.entities.pop(key, None)
             self.measurement_listeners.pop(key, None)
             self.notifications.pop(key, None)
             self.notifications.pop("access_" + key, None)
-            for suffix in (key, key + "_recovered", "access_" + key):
-                persistent_notification.async_dismiss(self.hass, "homepod_sensor_link_" + suffix)
             self.sync_targets()
             self.saved.pop(key, None)
-            self.hass.config_entries.async_update_entry(
-                self.entry,
-                data={
-                    "device_keys": list(self.records),
-                    "pins": {k: v for k, v in self.entry.data.get("pins", {}).items() if k != key},
-                    "admin_pins": {k: v for k, v in self.entry.data.get("admin_pins", {}).items() if k != key},
-                },
-            )
-            remove_owned_registry(self.hass, self.entry.entry_id, key)
-            self.clear_issues(key)
+            forget_devices(self.hass, self.entry, {key})
         self.coordinator.async_set_updated_data(self.engine.snapshot())
+        if deferred_error is not None:
+            raise deferred_error
 
     async def notify(self, target: Target, state: DeviceState, recovered: bool) -> None:
         key = target["entry_id"]
@@ -834,8 +1008,7 @@ class Runtime:
         name = "HomePod"
         notification_id = "homepod_sensor_link_" + key
         if verified:
-            ir.async_delete_issue(self.hass, DOMAIN, "administrator_" + target["entry_id"])
-            persistent_notification.async_dismiss(self.hass, notification_id)
+            _clear_administrator_alert(self.hass, target["entry_id"])
         else:
             create_issue(
                 self.hass,
@@ -854,9 +1027,6 @@ class Runtime:
                 title="HomePod recovery credentials need attention",
                 notification_id=notification_id,
             )
-
-    def clear_issues(self, key: str) -> None:
-        clear_device_issues(self.hass, key)
 
     async def stop(self) -> None:
         async with self._stop_lock:
@@ -882,6 +1052,8 @@ class Runtime:
             self.measurement_listeners.clear()
             if hasattr(self, "engine"):
                 async with self.engine.lock:
+                    for key in tuple(self._expiry):
+                        self._cancel_expiry(key)
                     try:
                         if self._preflight_state_dirty:
                             await self._persist_preflight_checkpoint(self.engine.snapshot())

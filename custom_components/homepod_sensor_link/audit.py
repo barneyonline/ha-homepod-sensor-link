@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 from .models import Data, Target, Clock, SaveState, ProvisioningBackend
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from .engine import RecoveryEngine, DeviceState
 
 
 import asyncio
 
+from .backend import ListPairingsPermissionDenied
 from .engine import SafetyFailure
 
 AUDIT_INTERVAL = 7 * 86400
 AUDIT_RETRY = 3600
+
+
+def _checked_since(state: DeviceState, started: float) -> bool:
+    return state.recovery_last_checked is not None and state.recovery_last_checked > started
 
 
 class RecoveryAudit:
@@ -22,9 +27,12 @@ class RecoveryAudit:
         save: SaveState,
         notify: Callable[[Target, DeviceState, bool], Awaitable[None]],
         clock: Clock,
+        *,
+        publish_audit: Callable[[], None] | None = None,
     ) -> None:
         self.engine, self.backend, self.save = engine, backend, save
         self.notify, self.clock = notify, clock
+        self.publish_audit = publish_audit
 
     async def _device(self, target: Target, force: bool) -> Data | None:
         if not self.engine.is_active() or not target.get("recovery", True):
@@ -38,7 +46,8 @@ class RecoveryAudit:
         try:
             result = await self.backend.inspect_recovery(target)
         except Exception as error:
-            state.recovery_status = "rejected" if isinstance(error, SafetyFailure) else "unreachable"
+            rejected = isinstance(error, (SafetyFailure, ListPairingsPermissionDenied))
+            state.recovery_status = "rejected" if rejected else "unreachable"
             state.recovery_error = type(error).__name__
             result = {
                 "entry_id": target["entry_id"],
@@ -47,10 +56,31 @@ class RecoveryAudit:
             }
             await self.notify(target, state, False)
         else:
-            state.recovery_status, state.recovery_error = "verified", None
-            state.recovery_last_verified = self.clock()
-            await self.notify(target, state, True)
+            await self._verified(target, state, self.clock())
         return result
+
+    async def _verified(self, target: Target, state: DeviceState, verified_at: float) -> None:
+        """Record a successful administrator check from an audit or reauthentication."""
+        state.recovery_status, state.recovery_error = "verified", None
+        state.recovery_last_verified = verified_at
+        await self.notify(target, state, True)
+
+    def newer_failure(self, key: str, started: float) -> bool:
+        state = self.engine.states[key]
+        return state.recovery_status != "verified" and _checked_since(state, started)
+
+    async def accept_verified(self, checks: Sequence[tuple[Target, float]]) -> None:
+        """Apply completed credential probes once under the caller's engine lock."""
+        changed = False
+        for target, started in checks:
+            state = self.engine.states[target["entry_id"]]
+            if _checked_since(state, started):
+                continue
+            state.recovery_last_checked = started
+            await self._verified(target, state, started)
+            changed = True
+        if changed:
+            await self.save(self.engine.snapshot())
 
     async def check(self, force: bool = False) -> list[Data]:
         async with self.engine.lock:
@@ -61,4 +91,6 @@ class RecoveryAudit:
             results = [result for task in tasks if (result := task.result()) is not None]
             if results:
                 await self.save(self.engine.snapshot())
+                if force and self.publish_audit is not None:
+                    self.publish_audit()
             return results

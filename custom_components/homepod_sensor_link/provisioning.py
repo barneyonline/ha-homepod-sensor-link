@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 from typing import cast
+from enum import Enum, auto
+from collections.abc import Callable
+from dataclasses import dataclass
+from .credentials import administrator_pin
 from .models import Data, Target, Record, Readings, Clock, ProvisioningBackend
 from homeassistant.core import HomeAssistant
-from .vault import Vault
+from .vault import JournalSyncError, Vault
 
 
 import asyncio
@@ -14,10 +18,31 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .backend import ListPairingsPermissionDenied
-from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused
+from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, recent_attempts, attempt_limit_reached
 
 BOOT = "homepod_sensor_link.boot"
 PREPARATION_PROBE_TIMEOUT = 120
+
+
+class CredentialAction(Enum):
+    SETUP = auto()
+    TRANSITION = auto()
+    REAUTH = auto()
+    RESUME = auto()
+    ENABLE_RECOVERY = auto()
+
+    @property
+    def credentials_only(self) -> bool:
+        """Verify access without granting permission for a new pairing."""
+        return self in (CredentialAction.REAUTH, CredentialAction.ENABLE_RECOVERY)
+
+
+@dataclass(frozen=True, repr=False)
+class VerifiedRecovery:
+    """A verified change awaiting acceptance by the original config entry."""
+
+    record: Record
+    revision: object
 
 
 class AccessoryPinRequired(SafetyFailure):
@@ -53,6 +78,21 @@ def make_owned(identifier: str, public: str, endpoint: Data) -> Target:
     return target
 
 
+def requires_reauth(record: Record) -> bool:
+    return not record.get("cancelled") and (
+        record["target"].get("recovery", True) is True or record["phase"] == "needs_credentials"
+    )
+
+
+def has_sensor_access(record: Record | None) -> bool:
+    return record is not None and record["phase"] in ("active", "verified")
+
+
+def preserve_on_probe_failure(record: Record | None, action: CredentialAction) -> bool:
+    """A rejected credential must not replace a working or paused connection."""
+    return action is CredentialAction.REAUTH or has_sensor_access(record) or bool(record and record.get("cancelled"))
+
+
 async def prepare(
     hass: HomeAssistant,
     vault: Vault,
@@ -63,9 +103,8 @@ async def prepare(
     discovered: dict[str, Data],
     *,
     flow_id: str | None = None,
-    force_validate: bool = False,
-    preserve_recovery: bool = False,
-    transition_confirmed: bool = False,
+    action: CredentialAction = CredentialAction.SETUP,
+    stage_recovery: Callable[[VerifiedRecovery], None] | None = None,
     preferred_keys: frozenset[str] = frozenset(),
     required_key: str | None = None,
     verified_only: bool = False,
@@ -76,31 +115,43 @@ async def prepare(
         previous = vault.record_for_accessory(identifier, preferred_keys=preferred_keys, required_key=required_key)
         if required_key is not None and previous is None:
             continue
+        if action is CredentialAction.RESUME and previous and previous["phase"] != "needs_credentials":
+            continue
+        # An abandoned setup has no Manage menu yet. A fresh import can
+        # attach it after verification, but cannot lift its pause.
+        attach_paused = bool(previous and previous.get("cancelled") and action is not CredentialAction.RESUME)
+        if (
+            previous
+            and attach_paused
+            and (required_key is not None or previous["target"]["entry_id"] in preferred_keys)
+        ):
+            continue
         recovery = identifier in recovery_ids
-        if preserve_recovery and previous is not None:
-            recovery = previous["target"].get("recovery", True)
-            if not recovery and previous["phase"] != "needs_credentials":
+        if action is CredentialAction.REAUTH and previous is not None:
+            if not requires_reauth(previous):
                 continue
+            recovery = previous["target"].get("recovery", True)
         transitioning = previous is not None and previous["phase"] == "transition_required"
-        if transitioning and not transition_confirmed:
+        if transitioning and action is not CredentialAction.TRANSITION:
             raise SafetyFailure("explicit_transition_required")
         pinned_source = previous.get("source_pin") if previous else None
         preserve_previous = False
-        if previous and verified_only:
+        if previous and (verified_only or attach_paused):
             target = previous["target"]
             if (
                 "ha_key" in target
                 and imported["accessories"].get(identifier.lower()) != target["accessory_key"].lower()
             ):
                 continue
-            preserve_previous = previous["phase"] != "needs_credentials" or previous.get("cancelled", False)
+            preserve_previous = previous["phase"] != "needs_credentials"
             if preserve_previous and (not pinned_source or previous.get("authorised_boot") == boot_id(hass)):
                 continue
         if (
             previous
             and not transitioning
-            and not force_validate
+            and action is CredentialAction.SETUP
             and not verified_only
+            and not attach_paused
             and previous["phase"] != "needs_credentials"
             and not (recovery and "source" not in previous["target"])
         ):
@@ -121,14 +172,18 @@ async def prepare(
             target["recovery"] = recovery
         target.pop("source", None)
         source = None
+        candidates = imported.get("controllers", [])
+        if pinned_source:
+            # Select locally before limiting network probes. An earlier valid
+            # administrator must never replace or obscure the pinned identity.
+            candidates = [candidate for candidate in candidates if administrator_pin(candidate) == pinned_source]
+            if not candidates:
+                raise SafetyFailure("recovery_identity_changed")
         # Keep the network deadline outside the durable commit so an expired
         # read-only probe cannot hide a successful journal write from the flow.
         async with asyncio.timeout(PREPARATION_PROBE_TIMEOUT):
-            for candidate in imported.get("controllers", [])[:3]:
+            for candidate in candidates[:3]:
                 if candidate["iOSPairingId"] == target["ha_id"]:
-                    continue
-                candidate_pin = {k: v for k, v in candidate.items() if k != "iOSDeviceLTSK"}
-                if preserve_previous and candidate_pin != pinned_source:
                     continue
                 trial = {**target, "source": candidate}
                 try:
@@ -141,11 +196,11 @@ async def prepare(
                     continue
                 # Network/read failures deliberately stop matching; they do not
                 # justify trying every identity or permitting a pairing write.
-                if pinned_source and pinned_source != candidate_pin:
-                    raise SafetyFailure("recovery_identity_changed")
                 source = candidate
                 break
-        if source is None and verified_only:
+        if source is None and (
+            verified_only or required_key is not None or preserve_on_probe_failure(previous, action)
+        ):
             continue
         if preserve_previous:
             # The matching administrator has authenticated. Keep the interrupted journal and its write authority.
@@ -158,7 +213,7 @@ async def prepare(
             "target": target,
             "name": discovered.get(identifier, {}).get("name", "HomePod"),
             "phase": "prepared",
-            "cancelled": False,
+            "cancelled": attach_paused,
             "error": None,
             "flow_id": flow_id,
         }
@@ -167,14 +222,32 @@ async def prepare(
             record["phase"] = "needs_credentials"
         else:
             target["source"] = deepcopy(source)
-            record["source_pin"] = {k: v for k, v in source.items() if k != "iOSDeviceLTSK"}
-        if previous and (previous.get("commissioned") or previous["phase"] == "active") and "source" in target:
-            record["commissioned"] = True
-            record["phase"] = "verified"
-            record.pop("authorised_boot", None)
-        if record["phase"] == "prepared":
-            record["authorised_boot"] = boot_id(hass)
-        if await vault.put(target["entry_id"], record, revision=revision, new_accessory=previous is None):
+            record["source_pin"] = administrator_pin(source)
+        # Reauthentication and Enable recovery only verify credentials.
+        # Neither takes ownership of another flow nor grants a pairing write.
+        if (
+            previous
+            and previous["phase"] != "needs_credentials"
+            and (action.credentials_only or has_sensor_access(previous))
+        ):
+            record = {**previous, "target": target, "source_pin": record["source_pin"]}
+            if record.get("error") == "verification_failed":
+                record["error"] = None
+        elif record["phase"] == "prepared":
+            # Older failed imports could leave a commissioned sensor waiting
+            # for credentials. Rejoin normal polling and its recovery limits.
+            if record.get("commissioned"):
+                record["phase"] = "verified"
+            if action.credentials_only or attach_paused or record.get("commissioned"):
+                record.pop("authorised_boot", None)
+            else:
+                record["authorised_boot"] = boot_id(hass)
+        if stage_recovery is not None:
+            # An existing device is never part of this flow's setup rollback.
+            record["flow_id"] = previous.get("flow_id") if previous else None
+            stage_recovery(VerifiedRecovery(record, revision))
+            results.append(target["entry_id"])
+        elif await vault.put(target["entry_id"], record, revision=revision, new_accessory=previous is None):
             results.append(target["entry_id"])
     return results
 
@@ -217,6 +290,8 @@ class Provisioner:
         except SafetyFailure:
             record.update(phase="blocked", error="identity_validation_failed")
             return await self._save_inspection(key, record, revision), None
+        except JournalSyncError:
+            raise
         except Exception:
             record["error"] = "device_unreachable"
             if record != previous:
@@ -243,8 +318,10 @@ class Provisioner:
         # Persist before the first pairing operation, even if cancellation or an
         # ambiguous network result follows. Reuse this target on every retry.
         now = self.clock()
-        attempts = [t for t in record.get("onboarding_attempts", []) if now - t < 86400]
-        if len(attempts) >= 3 or (attempts and now - attempts[-1] < 3600):
+        # Both paths run under the engine lock. A previous recovery reservation
+        # may exist only in the durable state, before onboarding was resumed.
+        attempts = recent_attempts(now, record.get("onboarding_attempts", []), self.vault.recovery_attempts(key))
+        if attempt_limit_reached(now, attempts):
             record["error"] = "pairing_rate_limit"
             return await self._save_inspection(key, record, revision), None
         record["onboarding_attempts"] = attempts + [now]
@@ -273,6 +350,8 @@ class Provisioner:
             record["error"] = "competing_recovery"
         except SafetyFailure:
             record.update(phase="blocked", error="pairing_safety_failed")
+        except JournalSyncError:
+            raise
         except Exception:
             record["error"] = "onboarding_incomplete"
         else:
@@ -282,9 +361,3 @@ class Provisioner:
             return record, values
         revision = self.vault.inspection_revision(key, revision, target)
         return await self._save_inspection(key, record, revision), None
-
-    async def cancel(self, key: str) -> None:
-        record = self.vault.record(key)
-        record["cancelled"] = True
-        record.pop("authorised_boot", None)
-        await self.vault.put(key, record)
