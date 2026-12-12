@@ -75,6 +75,19 @@ class EndpointPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 pairing._ensure_connected.assert_awaited_once()
             self.assertEqual(factory.call_args.args[1]["AccessoryIP"], "192.0.2.2")
 
+    async def test_rediscovered_admin_list_failure_identifies_preservation_stage(self):
+        first, second = self.pairing(OSError()), self.pairing()
+        second.list_pairings = AsyncMock(side_effect=TimeoutError)
+        with (
+            backend_module.trace_read(),
+            patch.object(self.backend, "endpoint", AsyncMock(return_value={"AccessoryIP": "192.0.2.2"})),
+            patch.object(backend_module, "IpPairing", side_effect=[first, second]),
+        ):
+            with self.assertRaises(TimeoutError):
+                await self.backend.inspect_recovery(self.target)
+            self.assertEqual(backend_module.read_stage.get(), "preservation")
+            self.assertEqual(backend_module.read_route.get(), "discovery")
+
     async def test_identity_rejections_never_trigger_discovery_fallback(self):
         for error, source, expected in (
             (AuthenticationError("disposable"), False, AuthenticationFailure),

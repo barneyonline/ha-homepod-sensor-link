@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, cast
-from .models import Target, Snapshot, PairingRow, Clock, SaveState, Backend
+from typing import Any, NamedTuple, cast, get_args
+from .models import ReadFailure, ReadStage, ReadRoute, Target, Snapshot, PairingRow, Clock, SaveState, Backend
 from collections.abc import Awaitable, Callable, Collection
 
 
@@ -45,6 +45,37 @@ class RecoveryPaused(OSError):
     """Another recovery owner appeared; no pairing write is permitted."""
 
 
+_READ_ERRORS = frozenset(
+    {
+        "Exception",
+        "OSError",
+        "TimeoutError",
+        "ValueError",
+        "KeyError",
+        "TypeError",
+        "RuntimeError",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "AuthenticationFailure",
+        "SafetyFailure",
+        "AccessoryIdMismatch",
+        "AccessoryDisconnectedError",
+        "AccessoryNotFoundError",
+        "UnpairedError",
+        "InvalidSignatureError",
+        "AuthenticationError",
+    }
+)
+
+
+def read_error_type(error: Exception) -> str:
+    """Do not copy arbitrary exception names into diagnostics or storage."""
+    name = type(error).__name__
+    return name if name in _READ_ERRORS else "Exception"
+
+
 @dataclass
 class DeviceState:
     status: str = "starting"
@@ -60,6 +91,15 @@ class DeviceState:
     reason: str | None = None
     last_error_type: str | None = None
     last_error_location: str | None = None
+    last_read_failure: ReadFailure | None = None
+    reads: int = 0
+    failures: int = 0
+    consecutive_failures: int = 0
+    last_success_ms: int | None = None
+    last_success_route: ReadRoute | None = None
+    startup_since: float | None = None
+    first_read_ms: int | None = None
+    first_verified_ms: int | None = None
     publication_pending: bool = False
     pending_pairing_added: bool = False
     publication_attempts: list[float] = field(default_factory=list)
@@ -68,8 +108,43 @@ class DeviceState:
     recovery_status: str = "not_checked"
     recovery_error: str | None = None
 
+    def begin_startup(self, now: float) -> None:
+        """Keep the original start across HA retries until publication succeeds."""
+        if self.startup_since is None:
+            self.startup_since = now
+            self.first_read_ms = self.first_verified_ms = None
+
+    def record_failure(self, failure: ReadFailure) -> None:
+        self.reads += 1
+        self.failures += 1
+        self.consecutive_failures += 1
+        self.last_read_failure = failure
+
+    def record_success(self, now: float, duration_ms: int, route: ReadRoute) -> None:
+        self.reads += 1
+        self.consecutive_failures = 0
+        self.last_success_ms, self.last_success_route = duration_ms, route
+        if self.startup_since is not None and self.first_read_ms is None:
+            self.first_read_ms = max(duration_ms, round((now - self.startup_since) * 1000))
+
+    def publication_verified(self, now: float) -> None:
+        if self.startup_since is not None:
+            self.first_verified_ms = max(self.first_read_ms or 0, round((now - self.startup_since) * 1000))
+            self.startup_since = None
+
+    def can_retry_read(self) -> bool:
+        """Never use a reachability retry for unfinished recovery work."""
+        return self.status == "unreachable" and not (
+            self.blocked or self.publication_pending or self.pending_pairing_added
+        )
+
     def public(self) -> dict[str, Any]:
-        return dict(vars(self), attempts=list(self.attempts), publication_attempts=list(self.publication_attempts))
+        return dict(
+            vars(self),
+            attempts=list(self.attempts),
+            publication_attempts=list(self.publication_attempts),
+            last_read_failure=self.last_read_failure and self.last_read_failure.copy(),
+        )
 
     @classmethod
     def restore(cls, value: dict[str, Any]) -> DeviceState:
@@ -92,6 +167,7 @@ class DeviceState:
         import math
 
         timestamps = (
+            "startup_since",
             "last_checked",
             "last_completed",
             "last_verified",
@@ -107,7 +183,14 @@ class DeviceState:
         if (
             any(getattr(state, key) is not None and not finite(getattr(state, key)) for key in timestamps)
             or any(
-                type(getattr(state, key)) is not int or getattr(state, key) < 0 for key in ("auth_failures", "repairs")
+                type(getattr(state, key)) is not int or getattr(state, key) < 0
+                for key in ("auth_failures", "repairs", "reads", "failures", "consecutive_failures")
+            )
+            or not state.consecutive_failures <= state.failures <= state.reads
+            or (state.last_success_route is not None and state.last_success_route not in get_args(ReadRoute))
+            or any(
+                value is not None and (type(value) is not int or value < 0)
+                for value in (state.last_success_ms, state.first_read_ms, state.first_verified_ms)
             )
             or any(
                 type(getattr(state, key)) is not bool
@@ -117,6 +200,19 @@ class DeviceState:
                 not isinstance(getattr(state, key), list) or not all(finite(t) for t in getattr(state, key))
                 for key in ("attempts", "publication_attempts")
             )
+        ):
+            raise SafetyFailure("invalid_persisted_state")
+        failure = state.last_read_failure
+        if failure is not None and not (
+            isinstance(failure, dict)
+            and failure.keys() == {"time", "stage", "route", "type", "duration_ms"}
+            and finite(failure["time"])
+            and failure["stage"] in get_args(ReadStage)
+            and failure["route"] in get_args(ReadRoute)
+            and isinstance(failure["type"], str)
+            and failure["type"] in _READ_ERRORS
+            and type(failure["duration_ms"]) is int
+            and failure["duration_ms"] >= 0
         ):
             raise SafetyFailure("invalid_persisted_state")
         # A failed repair may already have reached the accessory; retain pending
@@ -216,20 +312,26 @@ class RecoveryEngine:
                 await check_devices()
             await self.save(self.snapshot())
 
-    async def check_targets(self, targets: list[Target], *, verified_reports: Collection[str] = ()) -> None:
+    async def check_targets(
+        self, targets: list[Target], *, verified_reports: Collection[str] = (), read_only: bool = False
+    ) -> None:
         async with asyncio.TaskGroup() as group:
             for target in targets:
-                group.create_task(self.check_target(target, report_verified=target["entry_id"] in verified_reports))
+                group.create_task(
+                    self.check_target(
+                        target, report_verified=target["entry_id"] in verified_reports, read_only=read_only
+                    )
+                )
 
-    async def check_target(self, target: Target, *, report_verified: bool = False) -> None:
+    async def check_target(self, target: Target, *, report_verified: bool = False, read_only: bool = False) -> None:
         """Check a device under the lock, optionally using a report verified in this poll."""
         if self.is_active():
-            await self._check(target, report_verified=report_verified)
+            await self._check(target, report_verified=report_verified, read_only=read_only)
             key = target["entry_id"]
             self.states[key].last_completed = self.clock()
             self.check_completed(key)
 
-    async def _check(self, target: Target, *, report_verified: bool) -> None:
+    async def _check(self, target: Target, *, report_verified: bool, read_only: bool) -> None:
         state = self.states[target["entry_id"]]
         now = self.clock()
         state.last_checked = now
@@ -253,6 +355,10 @@ class RecoveryEngine:
                 await self.backend.read_ha(target)
         except AuthenticationFailure:
             state.last_error_type, state.last_error_location = "AuthenticationFailure", None
+            if read_only:
+                # A reachability retry cannot advance the repair policy.
+                state.status, state.reason = "authentication_failed", None
+                return
             state.auth_failures += 1
             if state.auth_since is None:
                 state.auth_since = now
@@ -266,7 +372,7 @@ class RecoveryEngine:
             # messages, locals, key material, or remote response contents.
             frames = traceback.extract_tb(error.__traceback__)
             frame = frames[-1] if frames else None
-            state.last_error_type = type(error).__name__
+            state.last_error_type = read_error_type(error)
             state.last_error_location = (
                 f"{PurePath(frame.filename).name}:{frame.lineno}:{frame.name}" if frame else None
             )
@@ -289,7 +395,7 @@ class RecoveryEngine:
                     await self.notify(target, state, False)
                     return
                 except Exception:
-                    if not self.automatic_recovery or not target.get("recovery", True):
+                    if read_only or not self.automatic_recovery or not target.get("recovery", True):
                         state.status, state.reason = "publication_unavailable", "sensor_reports_not_fresh"
                         return
                     state.publication_pending = True

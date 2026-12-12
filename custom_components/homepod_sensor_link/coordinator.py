@@ -15,6 +15,7 @@ from zeroconf.asyncio import AsyncZeroconf
 
 
 import asyncio
+from asyncio import sleep
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -34,10 +35,18 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
-from .backend import HomeKitBackend
+from .backend import HomeKitBackend, trace_read, read_stage, read_route
 from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
-from .engine import INTERVAL, RecoveryEngine, SafetyFailure, AuthenticationFailure, DeviceState, recent_attempts
+from .engine import (
+    INTERVAL,
+    RecoveryEngine,
+    SafetyFailure,
+    AuthenticationFailure,
+    DeviceState,
+    recent_attempts,
+    read_error_type,
+)
 from .provisioning import Provisioner, VerifiedRecovery, boot_id, has_sensor_access
 from .vault import JournalSyncError, Vault, VaultStates, async_drain_future, same_management_revision
 from .watchdog import HeartbeatWatchdog
@@ -45,6 +54,8 @@ from .watchdog import HeartbeatWatchdog
 _LOGGER = logging.getLogger(__name__)
 OWNER = DOMAIN + ".owner"
 STARTUP_SAMPLE_MAX_AGE = 30
+RETRY_OFFSETS = (10, 30, 60)
+RETRY_WAKE_TOLERANCE = 1.0
 READING_LIFETIME = 2 * INTERVAL
 
 
@@ -214,6 +225,8 @@ class Runtime:
         self.name_refresh_task: asyncio.Task[None] | None = None
         self.cancel_name_retry: Callable[[], None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
+        self.retry_task: asyncio.Task[None] | None = None
+        self._retry_keys: set[str] = set()
         self._use_startup_samples = False
         self.setup_pending = False
         self.records: dict[str, Record] = {}
@@ -475,6 +488,9 @@ class Runtime:
         record = await cast(Vault, self.vault).checkpoint_pairing_target(target, before_write=before_write)
         self.records[target["entry_id"]] = record
 
+    def _elapsed_ms(self, start: float) -> int:
+        return round((self.hass.loop.time() - start) * 1000)
+
     async def read_target(self, target: Target) -> Readings:
         key = target["entry_id"]
         previous = self._startup_samples.pop(key, None) if self._use_startup_samples else None
@@ -491,7 +507,24 @@ class Runtime:
                 # Entities added after preflight report this original sample.
                 # Do not change its timestamp or bypass publication verification.
                 return sample[1]
-        values = await self.backend.read_ha(target)
+        state = self.engine.states[key]
+        start = self.hass.loop.time()
+        with trace_read():
+            try:
+                values = await self.backend.read_ha(target)
+            except Exception as error:
+                state.record_failure(
+                    {
+                        "time": self.engine.clock(),
+                        "stage": read_stage.get(),
+                        "route": read_route.get(),
+                        "type": read_error_type(error),
+                        "duration_ms": self._elapsed_ms(start),
+                    }
+                )
+                raise
+            else:
+                state.record_success(self.engine.clock(), self._elapsed_ms(start), read_route.get())
         self.publish(target, values)
         return values
 
@@ -533,6 +566,7 @@ class Runtime:
             state = self.engine.states[target["entry_id"]]
             if state.blocked:
                 return "blocked"
+            state.begin_startup(self.engine.clock())
             try:
                 await self.read_target(target)
             except AuthenticationFailure:
@@ -688,7 +722,66 @@ class Runtime:
                                     if record["phase"] == "verified" and self.engine.states[key].status == "healthy"
                                 )
                             )
+            # Anchor offsets at poll completion, after the audit releases its lock.
+            self._schedule_read_retries()
         return self.engine.snapshot()
+
+    def _schedule_read_retries(self) -> None:
+        if self.stopped:
+            return
+        # Full checks and read retries share the engine lock. After the audit
+        # releases it, any pending retry is asleep and safe to supersede.
+        pending = set[str]()
+        if self.retry_task is not None and not self.retry_task.done():
+            pending = self._retry_keys
+            self.retry_task.cancel()
+        # Carry unfinished startup retries through a manual check. Once the
+        # retry window ends, leave persistently offline devices on normal polling.
+        candidates = {
+            key
+            for key in self._retry_candidates(set(self.records))
+            if self._use_startup_samples or key in pending or self.fresh_reading(key) is not None
+        }
+        self._retry_keys = candidates
+        if candidates:
+            self.retry_task = self.entry.async_create_background_task(
+                self.hass,
+                self._retry_reads(candidates, monotonic()),
+                "HomePod Sensor Link read retries",
+                eager_start=False,
+            )
+
+    def _retry_candidates(self, keys: set[str]) -> set[str]:
+        return {
+            key
+            for key in keys
+            if (record := self.records.get(key))
+            and record["phase"] == "active"
+            and not record.get("cancelled")
+            and self.engine.states[key].can_retry_read()
+            and not record["target"].get("expected_pairings")
+        }
+
+    async def _retry_reads(self, keys: set[str], start: float) -> None:
+        """Retry a failed poll without resetting the five-minute coordinator timer."""
+        try:
+            for offset in RETRY_OFFSETS:
+                # Never replay overdue slots or queue behind another check.
+                delay = start + offset - monotonic()
+                if delay <= 0:
+                    continue
+                await sleep(delay)
+                if monotonic() > start + offset + RETRY_WAKE_TOLERANCE or self.engine.lock.locked():
+                    continue
+                async with self.engine.lock:
+                    keys = self._retry_candidates(keys)
+                    if not keys or not self.engine.is_active():
+                        return
+                    await self.engine.check_targets([self.records[key]["target"] for key in keys], read_only=True)
+                    await self.save_state(self.engine.snapshot())
+                    self._publish_inventory()
+        except Exception:
+            self._report_check_failure()
 
     async def _check_devices(self, new_keys: set[str] | None = None) -> None:
         """Check active devices alongside provisioning under the engine lock."""
@@ -832,6 +925,7 @@ class Runtime:
 
     async def verify_publication(self, target: Target) -> None:
         self._verify_publication(target)
+        self.engine.states[target["entry_id"]].publication_verified(self.engine.clock())
 
     def _verify_publication(self, target: Target) -> None:
         key = target["entry_id"]
@@ -1033,6 +1127,9 @@ class Runtime:
             if self.closed:
                 return
             self.stopped = True
+            if self.retry_task is not None:
+                self.retry_task.cancel()
+                await asyncio.gather(self.retry_task, return_exceptions=True)
             await self.stop_preflight()
             self._startup_samples.clear()
             self.watchdog.stop()
