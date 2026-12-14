@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- With automatic recovery enabled, a regular poll can now clear “Sensor publication pending” during cooldown once both temperature and humidity reports are fresh. Pairing repairs still require separate verification (#57).
 
 ### 🔧 Improvements
 

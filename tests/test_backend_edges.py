@@ -255,6 +255,7 @@ class EngineEdgeTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.check_all()
         self.assertEqual(state.reason, "automatic_recovery_disabled")
         self.engine.automatic_recovery = True
+        self.verify.side_effect = OSError()
         self.reload.side_effect = SafetyFailure()
         await self.engine.check_all()
         self.assertTrue(state.blocked)
