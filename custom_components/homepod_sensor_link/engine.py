@@ -383,11 +383,11 @@ class RecoveryEngine:
             return
         else:
             state.auth_since, state.auth_failures = None, 0
-            if (
-                not reuse_report
-                and (not state.publication_pending or not self.automatic_recovery or not target.get("recovery", True))
-                and verify is not None
-            ):
+            recovery_enabled = self.automatic_recovery and target.get("recovery", True)
+            # A normal poll already publishes both measurements. Check those reports
+            # before spending a retry. Accepted pairing repairs keep their own checkpoint.
+            pending_repair = state.publication_pending and state.pending_pairing_added and recovery_enabled
+            if not reuse_report and not pending_repair and verify is not None:
                 try:
                     await verify(target)
                 except SafetyFailure:
@@ -395,12 +395,16 @@ class RecoveryEngine:
                     await self.notify(target, state, False)
                     return
                 except Exception:
-                    if read_only or not self.automatic_recovery or not target.get("recovery", True):
+                    if read_only or not recovery_enabled:
                         state.status, state.reason = "publication_unavailable", "sensor_reports_not_fresh"
                         return
-                    state.publication_pending = True
-                    await self.save(self.snapshot())
-            if state.publication_pending and (not self.automatic_recovery or not target.get("recovery", True)):
+                    if not state.publication_pending:
+                        state.publication_pending = True
+                        await self.save(self.snapshot())
+                else:
+                    if recovery_enabled:
+                        state.publication_pending = False
+            if state.publication_pending and not recovery_enabled:
                 state.status, state.reason = "publication_pending", "automatic_recovery_disabled"
             elif state.publication_pending:
                 await self._finish_publication(target, state)

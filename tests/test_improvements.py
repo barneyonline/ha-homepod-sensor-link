@@ -76,16 +76,48 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reload.await_count, 3)
         self.backend.restore_missing.assert_not_called()
 
-    async def test_native_retry_limit_survives_restart_and_expires(self):
+    async def restart_with_exhausted_publication_budget(self):
         self.verify.side_effect = OSError()
         await self.poll(0, 300, 600)
         self.engine = self.make_engine(self.saved[-1])
+
+    async def test_native_retry_limit_survives_restart_and_expires(self):
+        await self.restart_with_exhausted_publication_budget()
         await self.poll(900)
         self.assertEqual(self.reload.await_count, 3)
-        self.verify.side_effect = None
         await self.poll(3600)
         self.assertEqual(self.reload.await_count, 4)
+        self.verify.side_effect = None
+        await self.poll(3900)
+        self.assertEqual(self.reload.await_count, 4)
         self.assertEqual(self.engine.states["test"].status, "healthy")
+
+    async def test_publication_retry_can_verify_without_a_pairing_repair(self):
+        self.verify.side_effect = [OSError(), None]
+        await self.poll(0)
+        state = self.engine.states["test"]
+        self.assertEqual(state.status, "healthy")
+        self.assertFalse(state.publication_pending)
+        self.assertEqual(state.publication_attempts, [0])
+        self.assertEqual(state.repairs, 0)
+        self.assertIsNone(state.last_repair)
+        self.reload.assert_awaited_once_with(self.target)
+        self.backend.restore_missing.assert_not_called()
+
+    async def test_pending_reports_recover_after_restart_without_an_extra_read(self):
+        await self.restart_with_exhausted_publication_budget()
+        self.verify.side_effect = None
+        self.backend.read_ha.reset_mock()
+        await self.poll(900)
+        self.backend.read_ha.assert_awaited_once_with(self.target)
+        state = self.engine.states["test"]
+        self.assertEqual((state.status, state.reason, state.last_verified), ("healthy", None, 900))
+        self.assertFalse(self.saved[-1]["test"]["publication_pending"])
+        self.assertEqual(state.publication_attempts, [0, 300, 600])
+        self.assertEqual(self.reload.await_count, 3)
+        self.assertEqual(state.repairs, 0)
+        self.backend.restore_missing.assert_not_called()
+        self.notify.assert_awaited_with(self.target, state, True)
 
     async def test_changed_native_inventory_blocks_without_reload(self):
         self.verify.side_effect = SafetyFailure()

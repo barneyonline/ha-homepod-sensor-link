@@ -1670,6 +1670,36 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.stop()
 
+    async def test_late_sensor_registration_clears_pending_on_fresh_poll(self):
+        config, runtime = await self.make_runtime(phase="active")
+        platform = fixtures.sensor_platform(self.hass, config)
+        self.backend.read_ha.side_effect = None
+        self.backend.read_ha.return_value = {"temperature": 21, "humidity": 45}
+        try:
+            for index in range(4):
+                target = make_owned(f"synthetic-peer-{index}", self.target["accessory_key"], {})
+                target.update(source=self.source, recovery=True)
+                key = target["entry_id"]
+                runtime.records[key] = {**self.record, "target": target}
+                await self.vault.put(key, runtime.records[key])
+            runtime.sync_targets()
+            await runtime.coordinator.async_refresh()
+            self.assertEqual(len(runtime.engine.states), 5)
+            self.assertTrue(all(state.status == "publication_pending" for state in runtime.engine.states.values()))
+            await self.add_sensors(config, platform)
+            self.backend.read_ha.reset_mock()
+            await runtime.coordinator.async_refresh()
+            for target in runtime.targets:
+                key = target["entry_id"]
+                await runtime.verify_publication(target)
+                self.assertEqual(runtime.coordinator.data[key]["status"], "healthy")
+                self.assertFalse(self.vault.data["states"][key]["publication_pending"])
+            self.assertEqual(self.backend.read_ha.await_count, 5)
+            self.backend.restore_missing.assert_not_awaited()
+        finally:
+            await platform.async_reset()
+            await runtime.stop()
+
     async def test_missing_entity_reports_do_not_turn_preflight_into_healthy_publication(self):
         config, runtime = await self.make_runtime()
         try:
