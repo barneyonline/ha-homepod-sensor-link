@@ -24,3 +24,7 @@ coverage.json
 htmlcov/
 *.zip
 *.sha256
+
+# Swift Package Manager local build products
+/.build/
+/.swiftpm/
