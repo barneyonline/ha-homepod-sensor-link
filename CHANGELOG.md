@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- With automatic recovery enabled, a regular poll can now clear “Sensor publication pending” during cooldown once both temperature and humidity reports are fresh. Pairing repairs still require separate verification (#57).
+- None
 
 ### 🔧 Improvements
 
@@ -23,6 +23,28 @@ All notable changes to this project will be documented in this file.
 ### 🔄 Other changes
 
 - None
+
+## v1.5.2 - 2026-12-18
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- With automatic recovery enabled, a regular poll can now clear “Sensor publication pending” during cooldown once both temperature and humidity reports are fresh. Pairing repairs still require separate verification (#57, #60).
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- Added a Swift package so CodeQL can build the macOS helper automatically (#61).
 
 ## v1.5.1 - 2026-12-13
 
