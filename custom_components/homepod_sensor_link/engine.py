@@ -11,7 +11,6 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePath
-import traceback
 
 INTERVAL = 300
 GRACE = 600
@@ -312,16 +311,10 @@ class RecoveryEngine:
                 await check_devices()
             await self.save(self.snapshot())
 
-    async def check_targets(
-        self, targets: list[Target], *, verified_reports: Collection[str] = (), read_only: bool = False
-    ) -> None:
+    async def check_targets(self, targets: list[Target], *, verified_reports: Collection[str] = ()) -> None:
         async with asyncio.TaskGroup() as group:
             for target in targets:
-                group.create_task(
-                    self.check_target(
-                        target, report_verified=target["entry_id"] in verified_reports, read_only=read_only
-                    )
-                )
+                group.create_task(self.check_target(target, report_verified=target["entry_id"] in verified_reports))
 
     async def check_target(self, target: Target, *, report_verified: bool = False, read_only: bool = False) -> None:
         """Check a device under the lock, optionally using a report verified in this poll."""
@@ -370,11 +363,14 @@ class RecoveryEngine:
         except Exception as error:
             # Retain only code location and exception class, never exception
             # messages, locals, key material, or remote response contents.
-            frames = traceback.extract_tb(error.__traceback__)
-            frame = frames[-1] if frames else None
+            trace = error.__traceback__
+            while trace is not None and trace.tb_next is not None:
+                trace = trace.tb_next
             state.last_error_type = read_error_type(error)
             state.last_error_location = (
-                f"{PurePath(frame.filename).name}:{frame.lineno}:{frame.name}" if frame else None
+                f"{PurePath(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}:{trace.tb_frame.f_code.co_name}"
+                if trace is not None
+                else None
             )
             state.status, state.reason = "unreachable", "discovery_or_read_failed"
             state.auth_since, state.auth_failures = None, 0

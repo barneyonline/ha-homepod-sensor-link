@@ -18,7 +18,9 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
-- None
+- Missed sensor reads now update only the affected HomePods during retries and batch routine diagnostic writes. Safety blocks are saved immediately, even while another HomePod is still responding.
+- Failed reads now record the error location without opening source files on Home Assistant’s event loop.
+- Friendly-name discovery retries start at five minutes and gradually slow to once an hour when the unresolved devices and address hints stay the same. Changes to either reset the delay.
 
 ### 🔄 Other changes
 

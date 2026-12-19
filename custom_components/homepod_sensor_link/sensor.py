@@ -5,6 +5,7 @@ import asyncio
 from typing import cast
 from .models import Data, Target
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .entity import DeviceSensor
 from .coordinator import HomePodConfigEntry, Runtime
@@ -127,6 +128,14 @@ class RecoveryStatus(DeviceSensor):
         super().__init__(runtime, target)
         self._attr_unique_id = self.key + "_sensor_access"
         self._attr_translation_key = "sensor_access"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, self.runtime.retry_status_signal(self.key), self._handle_coordinator_update
+            )
+        )
 
     @property
     def native_value(self) -> str:

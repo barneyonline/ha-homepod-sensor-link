@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant.components import persistent_notification
 from homeassistant.util import dt as dt_util
@@ -476,6 +476,60 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await platform.async_reset()
                     await runtime.stop()
+
+    async def test_read_retries_report_only_the_failed_device_and_coalesce_journal_io(self):
+        config, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        original = DeviceSensor.async_write_ha_state
+        reports = []
+
+        def report(entity):
+            reports.append(entity.key)
+            original(entity)
+
+        for count in (1, 16, 64):
+            with self.subTest(devices=count):
+                for index in range(len(runtime.records), count):
+                    target = make_owned(f"retry-peer-{index}", self.target["accessory_key"], {})
+                    target["recovery"] = False
+                    runtime.records[target["entry_id"]] = {"target": target, "phase": "active"}
+                self.vault.data["records"] = deepcopy(runtime.records)
+                await self.vault.save_states({})
+                runtime.sync_targets()
+                runtime.engine.states[self.key].status = "unreachable"
+                runtime.coordinator.async_set_updated_data(runtime.engine.snapshot())
+                platform = fixtures.sensor_platform(self.hass, config)
+                entities = [
+                    entity
+                    for target in runtime.targets
+                    for entity in (
+                        sensor.RecoveryStatus(runtime, target),
+                        sensor.Measurement(runtime, target, "temperature"),
+                        sensor.Measurement(runtime, target, "humidity"),
+                    )
+                ]
+                self.backend.read_ha.reset_mock()
+                self.backend.read_ha.side_effect = TimeoutError
+                try:
+                    with (
+                        patch.object(DeviceSensor, "async_write_ha_state", report),
+                        patch.object(coordinator, "sleep", AsyncMock()),
+                        patch.object(vault_module, "_write", wraps=vault_module._write) as write,
+                        patch.object(vault_module.os, "fsync", wraps=vault_module.os.fsync) as fsync,
+                    ):
+                        await platform.async_add_entities(entities)
+                        reports.clear()
+                        failed = runtime.engine.states[self.key]
+                        before = failed.failures
+                        await runtime._retry_reads({self.key}, coordinator.monotonic())
+                        self.assertEqual(self.backend.read_ha.await_count, 3)
+                        self.assertEqual(reports, [self.key] * 3)
+                        self.assertEqual(runtime.coordinator.data[self.key]["failures"], before + 3)
+                        write.assert_called_once()
+                        self.assertEqual(fsync.call_count, 2)
+                        self.assertEqual(await self.vault.load_states(), runtime.engine.snapshot())
+                finally:
+                    await platform.async_reset()
 
     async def test_removal_readd_cleans_notifications_and_platform_inventory(self):
         config, runtime = await self.make_runtime()

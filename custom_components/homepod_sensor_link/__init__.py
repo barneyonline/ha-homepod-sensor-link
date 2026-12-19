@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import re
+from time import monotonic
 from typing import cast
 from aiohomekit.characteristic_cache import CharacteristicCacheMemory
 from aiohomekit.controller.ip import IpController
@@ -44,6 +45,7 @@ from .coordinator import (
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.SENSOR]
 NAME_RETRY_INTERVAL = timedelta(minutes=5)
+NAME_RETRY_MAX_INTERVAL = timedelta(hours=1)
 GENERIC_SENSOR_NAME = re.compile(r"HomePodSensor(?: [0-9]+ [0-9a-f]+)?", re.IGNORECASE)
 
 
@@ -292,36 +294,57 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
             if GENERIC_SENSOR_NAME.fullmatch(str(record.get("name", "")))
         }
 
-    async def update_names(generic: dict[str, Data] | None = None) -> None:
+    async def update_names(*, accessories: set[str] | None = None, hosts: list[str] | None = None) -> None:
         try:
-            if generic is None:
+            if accessories is None:
                 discovered = await discover_devices(hass)
             else:
-                accessories = {record["target"]["accessory_id"].lower() for record in generic.values()}
-                hints = dict.fromkeys(
-                    host
-                    for record in runtime.records.values()
-                    for host in discovery_hosts(record["target"].get("pairing", {}))
-                )
-                discovered = await discover_devices(hass, hosts=list(hints), name_accessories=accessories)
+                discovered = await discover_devices(hass, hosts=hosts, name_accessories=accessories)
             # Only applying metadata needs the lock. Select current records
             # afterwards so discovery cannot resurrect removed devices.
             async with runtime.engine.lock:
                 if runtime.stopped:
                     return
-                records = runtime.records if generic is None else records_with_generic_names()
+                records = runtime.records if accessories is None else records_with_generic_names()
                 await refresh_names(hass, records, vault, entry_id=entry.entry_id, discovered=discovered)
         except Exception:
             # Optional metadata must not interrupt sensor monitoring.
             return
 
+    last_name_retry_inputs: tuple[frozenset[str], frozenset[tuple[str, tuple[str, ...]]]] | None = None
+    name_retry_delay = NAME_RETRY_INTERVAL
+    next_name_retry = 0.0
+
     @callback
     def retry_names(_now: datetime) -> None:
+        nonlocal last_name_retry_inputs, name_retry_delay, next_name_retry
         task = runtime.name_refresh_task
-        if task is not None and task.done() and (generic := records_with_generic_names()):
-            runtime.name_refresh_task = entry.async_create_background_task(
-                hass, update_names(generic), "HomePod Sensor Link name retry"
-            )
+        if task is None or not task.done():
+            return
+        generic = records_with_generic_names()
+        if not generic:
+            last_name_retry_inputs = None
+            return
+        accessories = {record["target"]["accessory_id"].lower() for record in generic.values()}
+        # Named peers can still disprove an association. Only back off the
+        # cadence when the unresolved identities and all endpoint hints are unchanged.
+        endpoints = {
+            key: tuple(discovery_hosts(record["target"].get("pairing", {}))) for key, record in runtime.records.items()
+        }
+        inputs = (frozenset(accessories), frozenset(endpoints.items()))
+        now = monotonic()
+        if inputs != last_name_retry_inputs:
+            last_name_retry_inputs = inputs
+            name_retry_delay = NAME_RETRY_INTERVAL
+        elif now < next_name_retry:
+            return
+        else:
+            name_retry_delay = min(name_retry_delay * 2, NAME_RETRY_MAX_INTERVAL)
+        next_name_retry = now + name_retry_delay.total_seconds()
+        hosts = list(dict.fromkeys(host for addresses in endpoints.values() for host in addresses))
+        runtime.name_refresh_task = entry.async_create_background_task(
+            hass, update_names(accessories=accessories, hosts=hosts), "HomePod Sensor Link name retry"
+        )
 
     async def started(_hass: HomeAssistant) -> None:
         if runtime.stopped:
