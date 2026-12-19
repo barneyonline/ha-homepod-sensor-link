@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### ✨ New features
 
-- None
+- The local irestore reducer now accepts `--validate` to check controller key pairs and accessory records before writing a reduced export for new devices. This optional check requires Python’s `cryptography` package. Home Assistant still verifies device access and administrator permissions.
 
 ### 🐛 Bug fixes
 

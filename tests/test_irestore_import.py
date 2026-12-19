@@ -455,9 +455,11 @@ def write_export(path, rows):
     path.write_text(json.dumps({"General": rows}), encoding="utf-8")
 
 
-def run_reducer(source, controller_rows=None):
+def run_reducer(source, controller_rows=None, *, validate=False):
     script = Path(__file__).resolve().parents[1] / "scripts/reduce_irestore_export.py"
     command = [sys.executable, script, source]
+    if validate:
+        command.append("--validate")
     if controller_rows is not None:
         second = source.parent / "admin.json"
         write_export(second, controller_rows)
@@ -478,6 +480,88 @@ def combine_exports(rows, controller_rows):
 
 
 class IrestoreReductionTests(unittest.TestCase):
+    def test_local_validation_matches_import_and_counts_unique_records(self):
+        identity, accessory, _ = fixtures.export_fixture()
+        controller, paired, bluetooth = text_dump(identity, accessory)["General"]
+        raw = dump(identity, accessory, byte_account=True, byte_group=True)["General"]
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "keychain.json"
+            for rows, extra in (
+                ([controller, paired, bluetooth, *raw], None),
+                ([paired], [controller]),
+                (
+                    [
+                        *raw,
+                        labeled_record("metadata", bytes(64), "Paired HomeKit Accessory"),
+                    ],
+                    None,
+                ),
+            ):
+                write_export(source, rows)
+                result = run_reducer(source, extra, validate=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    "Verified controller key pairs: 1. Unique accessory records: 1",
+                    result.stdout,
+                )
+                self.assertIn("administrator permissions", result.stdout)
+                self.assertNotIn(controller["acct"], result.stdout + result.stderr)
+                self.assertNotIn(controller["v_Data"], result.stdout + result.stderr)
+                (output,) = source.parent.glob("homepod-irestore-*.json")
+                self.assertEqual(
+                    parse_export(output.read_bytes()),
+                    parse_export(json.dumps(dump(identity, accessory))),
+                )
+                output.unlink()
+
+    def test_local_validation_rejects_unusable_exports_without_writing_or_disclosing_records(
+        self,
+    ):
+        identity, accessory, _ = fixtures.export_fixture()
+        controller, paired, _ = text_dump(identity, accessory)["General"]
+        mismatch = labeled_record("private-id", bytes(64), "HomeKit Pairing Identity")
+        for rows, code in (
+            ([controller], "No accessory keys"),
+            ([paired], "irestore_no_controller"),
+            ([paired, mismatch], "irestore_controller_key_mismatch"),
+            (
+                [paired, record("private-id", bytes(64))],
+                "irestore_controller_key_mismatch",
+            ),
+            (
+                [
+                    paired,
+                    labeled_record("private-id", bytes(9), "HomeKit Pairing Identity"),
+                ],
+                "irestore_unsupported_key_format",
+            ),
+            (
+                [controller, paired, record(accessory["accessory_id"], bytes(32))],
+                "irestore_conflicting_records",
+            ),
+            ([controller, record("", bytes(32))], "irestore_invalid_records"),
+            ([controller, {**paired, "v_Data": "!"}], "irestore_invalid_records"),
+            ([controller, *([paired] * 65)], "64 accessory"),
+            ([paired, *([controller] * 65)], "64 controller"),
+        ):
+            with self.subTest(code=code), TemporaryDirectory() as directory:
+                source = Path(directory) / "keychain.json"
+                write_export(source, rows)
+                original = source.read_bytes()
+                result = run_reducer(source, validate=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr)
+                self.assertEqual(result.stdout, "")
+                for secret in (
+                    "private-id",
+                    controller["acct"],
+                    controller["v_Data"],
+                    paired["v_Data"],
+                ):
+                    self.assertNotIn(secret, result.stderr)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(list(source.parent.glob("homepod-irestore-*.json")), [])
+
     def bluetooth_record(self):
         row = record("bluetooth-metadata", bytes(16))
         row["_fieldOrder"] += ",desc"

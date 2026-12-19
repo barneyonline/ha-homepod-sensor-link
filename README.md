@@ -56,7 +56,7 @@ Temperature, humidity and sensor connection health, alongside options to add, im
 <!-- ha-marketplace:exclude-start -->
 [![Open HomePod Sensor Link in Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=barneyonline&repository=ha-homepod-sensor-link&category=integration)
 
-1. Prepare your controller credentials using the [credential extraction guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Credential-Extraction).
+1. Prepare your controller credentials using the [credential extraction guide](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Credential-Extraction). For irestore, [reduce the export locally](https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Troubleshooting-and-Support#reduce-an-irestore-export) before pasting. The development version of the reducer offers optional `--validate` checks for new devices.
 2. Install **HomePod Sensor Link** from **Settings → Marketplace**. Restart Home Assistant if prompted.
 3. Continue setup or open **Settings → Devices & services → Add integration → HomePod Sensor Link**. Import your CSV or JSON export, or enter the credentials manually.
 <!-- ha-marketplace:exclude-end -->
