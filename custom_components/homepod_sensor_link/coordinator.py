@@ -29,6 +29,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.core import CoreState
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -221,7 +222,7 @@ class Runtime:
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
         self.pending_tasks: dict[str, asyncio.Task[None]] = {}
         self.preflight_task: asyncio.Task[None] | None = None
-        self._preflight_state_dirty = False
+        self._state_dirty = False
         self.name_refresh_task: asyncio.Task[None] | None = None
         self.cancel_name_retry: Callable[[], None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
@@ -426,6 +427,9 @@ class Runtime:
         self.coordinator.data = self.engine.snapshot()
         self.coordinator.async_update_listeners()
 
+    def retry_status_signal(self, key: str) -> str:
+        return f"{DOMAIN}_retry_status_{self.entry.entry_id}_{key}"
+
     async def _check_new_devices(self, keys: set[str]) -> None:
         if self.hass.state != CoreState.running:
             return
@@ -573,7 +577,7 @@ class Runtime:
                 state.status = "authentication_failed"
             except SafetyFailure:
                 state.status, state.blocked, state.reason = "blocked", True, "identity_validation_failed"
-                self._preflight_state_dirty = True
+                self._state_dirty = True
                 await self.notify(target, state, False)
             except Exception:
                 state.status, state.auth_failures, state.auth_since = "unreachable", 0, None
@@ -640,12 +644,15 @@ class Runtime:
         if checkpoint is None:
             await self.save_state(snapshot)
         elif snapshot != checkpoint:
-            await self._persist_preflight_checkpoint(snapshot)
+            await self._persist_state_checkpoint(snapshot)
 
-    async def _persist_preflight_checkpoint(self, snapshot: Snapshot) -> None:
-        self._preflight_state_dirty = True
-        # Shutdown must drain even a save still waiting for the vault lock.
-        save = asyncio.create_task(self.save_state(snapshot))
+    async def _persist_state_checkpoint(self, snapshot: Snapshot) -> None:
+        self._state_dirty = True
+        # Finish the checkpoint even if cancellation arrives before the vault lock.
+        await self._drain_checkpoint(asyncio.create_task(self.save_state(snapshot)))
+
+    @staticmethod
+    async def _drain_checkpoint(save: asyncio.Task[None]) -> None:
         cancellation = await async_drain_future(save)
         save.result()
         if cancellation is not None:
@@ -777,11 +784,49 @@ class Runtime:
                     keys = self._retry_candidates(keys)
                     if not keys or not self.engine.is_active():
                         return
-                    await self.engine.check_targets([self.records[key]["target"] for key in keys], read_only=True)
-                    await self.save_state(self.engine.snapshot())
-                    self._publish_inventory()
+                    await self._retry_batch(keys)
+                    keys = self._retry_candidates(keys)
+                    if self._state_dirty and (not keys or offset == RETRY_OFFSETS[-1]):
+                        await self.save_state(self.engine.snapshot())
+                    if not keys:
+                        return
         except Exception:
             self._report_check_failure()
+
+    async def _retry_batch(self, keys: set[str]) -> None:
+        """Publish each result as it arrives, without waiting on slower peers."""
+        pending_blocks: set[str] = set()
+        checkpoint_lock = asyncio.Lock()
+
+        async def save_blocks() -> None:
+            # Simultaneous blocks can share one snapshot. Blocks observed during
+            # a write need a subsequent snapshot before the batch can return.
+            async with checkpoint_lock:
+                if pending_blocks:
+                    pending_blocks.clear()
+                    await self.save_state(self.engine.snapshot())
+
+        async def retry(key: str) -> None:
+            state = self.engine.states[key]
+            try:
+                await self.engine.check_target(self.records[key]["target"], read_only=True)
+            finally:
+                self._state_dirty = True
+                self.coordinator.data[key] = state.public()
+                async_dispatcher_send(self.hass, self.retry_status_signal(key))
+                if state.blocked:
+                    pending_blocks.add(key)
+                    save = asyncio.create_task(save_blocks())
+                    try:
+                        self._report_measurements(key)
+                    finally:
+                        await self._drain_checkpoint(save)
+
+        # Keep previously published coordinator snapshots isolated.
+        self.coordinator.data = dict(self.coordinator.data)
+        async with asyncio.TaskGroup() as group:
+            for key in keys:
+                group.create_task(retry(key))
 
     async def _check_devices(self, new_keys: set[str] | None = None) -> None:
         """Check active devices alongside provisioning under the engine lock."""
@@ -898,8 +943,8 @@ class Runtime:
         self.saved.update(current)
         await self.store.async_save(deepcopy(self.saved))
         # Peers can discover a new block while the initial checkpoint is saving.
-        if self._preflight_state_dirty and current == self.engine.snapshot():
-            self._preflight_state_dirty = False
+        if self._state_dirty and current == self.engine.snapshot():
+            self._state_dirty = False
 
     def public_snapshot(self) -> list[Data]:
         return [
@@ -1152,8 +1197,8 @@ class Runtime:
                     for key in tuple(self._expiry):
                         self._cancel_expiry(key)
                     try:
-                        if self._preflight_state_dirty:
-                            await self._persist_preflight_checkpoint(self.engine.snapshot())
+                        if self._state_dirty:
+                            await self._persist_state_checkpoint(self.engine.snapshot())
                     except Exception:
                         self._report_check_failure()
                     finally:

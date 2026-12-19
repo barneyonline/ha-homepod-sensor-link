@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import json
+import linecache
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -205,6 +206,158 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.publication_attempts, [])
             self.backend.restore_missing.assert_not_awaited()
 
+    async def test_retry_failure_diagnostics_keep_frame_metadata_without_source_lookup(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        state = runtime.engine.states[self.key]
+        state.status = "unreachable"
+
+        source = Path(self.directory.name) / "synthetic_retry_frame.py"
+        code = "def fail():\n    raise OSError('synthetic failure contents')\n"
+        source.write_text(code)
+        namespace = {}
+        exec(compile(code, str(source), "exec"), namespace)
+
+        async def read(_target):
+            namespace["fail"]()
+
+        self.backend.read_ha.side_effect = read
+        with (
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(linecache, "checkcache", wraps=linecache.checkcache) as checkcache,
+        ):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+        self.assertFalse(any(call.args == (str(source),) for call in checkcache.call_args_list))
+        self.assertEqual(state.last_error_type, "OSError")
+        self.assertEqual(state.last_error_location, f"{source.name}:2:fail")
+        self.assertEqual(state.failures, 3)
+
+    async def prepare_published_runtime(self):
+        config, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        platform = fixtures.sensor_platform(self.hass, config)
+        self.addAsyncCleanup(platform.async_reset)
+        await self.add_sensors(config, platform)
+        runtime.publish(self.target, {"temperature": 21, "humidity": 45})
+        await runtime.verify_publication(self.target)
+        return runtime
+
+    async def test_retry_persists_a_safety_block_and_updates_both_measurements(self):
+        runtime = await self.prepare_published_runtime()
+        runtime.engine.states[self.key].status = "unreachable"
+        self.backend.read_ha.side_effect = SafetyFailure()
+        with patch.object(runtime_module, "sleep", AsyncMock()):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+        self.backend.read_ha.assert_awaited_once()
+        self.backend.restore_missing.assert_not_awaited()
+        self.assertEqual(runtime.coordinator.data[self.key]["status"], "blocked")
+        for entity_id in runtime.entities[self.key].values():
+            self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
+        loaded = await Vault(self.hass).load()
+        self.assertTrue((await loaded.load_states())[self.key]["blocked"])
+
+    async def prepare_retry_pair(self, runtime):
+        peer = make_owned("retry-peer", self.target["accessory_key"], {})
+        peer["recovery"] = False
+        peer_key = peer["entry_id"]
+        runtime.records[peer_key] = {"target": peer, "phase": "active"}
+        await self.vault.put(peer_key, runtime.records[peer_key])
+        runtime.sync_targets()
+        keys = {self.key, peer_key}
+        for key in keys:
+            runtime.engine.states[key].status = "unreachable"
+        return keys
+
+    async def test_cancelled_retry_checkpoints_a_block_discovered_before_a_stalled_peer(self):
+        runtime = await self.prepare_published_runtime()
+        keys = await self.prepare_retry_pair(runtime)
+
+        stalled, blocked = asyncio.Event(), asyncio.Event()
+        save = runtime.save_state
+
+        async def read(target):
+            if target["entry_id"] == self.key:
+                raise SafetyFailure()
+            stalled.set()
+            await asyncio.Event().wait()
+
+        async def record_block(snapshot):
+            await save(snapshot)
+            blocked.set()
+
+        self.backend.read_ha.side_effect = read
+        with (
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(runtime, "save_state", side_effect=record_block),
+        ):
+            task = asyncio.create_task(runtime._retry_reads(keys, runtime_module.monotonic()))
+            try:
+                async with asyncio.timeout(2):
+                    await stalled.wait()
+                    await blocked.wait()
+                    loaded = await Vault(self.hass).load()
+                    self.assertTrue((await loaded.load_states())[self.key]["blocked"])
+                    self.assertFalse(task.done())
+                    for entity_id in runtime.entities[self.key].values():
+                        self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        loaded = await Vault(self.hass).load()
+        self.assertTrue((await loaded.load_states())[self.key]["blocked"])
+
+    async def test_simultaneous_retry_blocks_share_a_durable_checkpoint(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        keys = await self.prepare_retry_pair(runtime)
+        self.backend.read_ha.side_effect = SafetyFailure
+        with (
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(runtime, "save_state", wraps=runtime.save_state) as save,
+        ):
+            await runtime._retry_reads(keys, runtime_module.monotonic())
+        save.assert_awaited_once()
+        loaded = await Vault(self.hass).load()
+        states = await loaded.load_states()
+        for key in keys:
+            self.assertTrue(states[key]["blocked"])
+
+    async def test_shutdown_flushes_retry_diagnostics_before_controller_close(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].status = "unreachable"
+        self.backend.read_ha.side_effect = OSError()
+        between_attempts = asyncio.Event()
+
+        async def sleep(_delay):
+            if runtime.engine.states[self.key].failures:
+                between_attempts.set()
+                await asyncio.Event().wait()
+
+        with patch.object(runtime_module, "sleep", sleep):
+            runtime.retry_task = asyncio.create_task(runtime._retry_reads({self.key}, runtime_module.monotonic()))
+            try:
+                await asyncio.wait_for(between_attempts.wait(), 2)
+                self.assertNotIn(self.key, await self.vault.load_states())
+            finally:
+                await runtime.stop()
+        loaded = await Vault(self.hass).load()
+        self.assertEqual((await loaded.load_states())[self.key]["failures"], 1)
+
+    async def test_sleeping_retry_rechecks_whether_the_device_was_paused(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].status = "unreachable"
+
+        async def pause_during_sleep(_delay):
+            await runtime.cancel_device(self.key)
+
+        with patch.object(runtime_module, "sleep", pause_during_sleep):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+        self.assertTrue(self.vault.record(self.key)["cancelled"])
+        self.backend.read_ha.assert_not_awaited()
+
     async def test_retry_offsets_skip_busy_or_overrun_slots_without_catching_up(self):
         _, runtime = await self.make_runtime(recovery=False, phase="active")
         self.addAsyncCleanup(runtime.stop)
@@ -307,7 +460,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_journal_failure_raises_issue_and_stop_drains_sleep(self):
         _, runtime = await self.make_runtime(recovery=False, phase="active")
         self.addAsyncCleanup(runtime.stop)
-        self.backend.read_ha.side_effect = OSError()
+        self.backend.read_ha.side_effect = SafetyFailure()
         runtime.engine.states[self.key].status = "unreachable"
         with (
             patch.object(runtime_module, "sleep", AsyncMock()),
@@ -316,6 +469,9 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await runtime._retry_reads({self.key}, runtime_module.monotonic())
             report.assert_called_once()
+        self.assertTrue(runtime.engine.states[self.key].blocked)
+        runtime.engine.states[self.key].blocked = False
+        self.backend.read_ha.side_effect = OSError()
         await runtime.startup_refresh()
         retry = runtime.retry_task
         await runtime.startup_refresh()
@@ -1489,6 +1645,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         started = []
         retry_started, release_retry = asyncio.Event(), asyncio.Event()
         cancel_timer = Mock()
+        clock = 0
 
         async def discover(_hass, *, hosts, name_accessories):
             self.assertEqual(name_accessories, {self.target["accessory_id"]})
@@ -1508,6 +1665,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(integration, "async_track_time_interval", create=True, return_value=cancel_timer) as timer,
             patch.object(integration, "discover_devices", AsyncMock(return_value={})) as discovery,
+            patch.object(integration, "monotonic", lambda: clock),
             patch.object(integration, "refresh_names", onboarding.refresh_names),
         ):
             await integration.async_setup_entry(self.hass, config)
@@ -1528,7 +1686,21 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(discovery.await_count, 2)
                 self.assertEqual(self.vault.record(self.key)["name"], generic_name)
 
+                discovery.side_effect = None
+                for minute in (5, 15, 35, 75, 135, 195):
+                    with self.subTest(minute=minute):
+                        task = runtime.name_refresh_task
+                        clock = (minute - 1) * 60
+                        tick(now)
+                        self.assertIs(runtime.name_refresh_task, task)
+                        clock = minute * 60
+                        tick(now)
+                        self.assertIsNot(runtime.name_refresh_task, task)
+                        await runtime.name_refresh_task
+
                 discovery.side_effect = discover
+                # A named peer's hint changed even though the set of hosts did not.
+                runtime.records[peer_key]["target"]["pairing"].update(AccessoryIP="192.0.2.1", AccessoryPort=12345)
                 tick(now)
                 await asyncio.wait_for(retry_started.wait(), 1)
                 task = runtime.name_refresh_task
@@ -1544,7 +1716,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(registry.async_get(device.id).name_by_user, "My Test HomePod")
                 tick(now)
                 self.assertIs(runtime.name_refresh_task, task)
-                self.assertEqual(discovery.await_count, 3)
+                self.assertEqual(discovery.await_count, 9)
             finally:
                 release_retry.set()
                 await runtime.stop()
