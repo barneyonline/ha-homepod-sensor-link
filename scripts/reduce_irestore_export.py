@@ -64,18 +64,20 @@ def pairing_fields(record):
 
 
 def declared_bytes(record, fields, name):
-    value = record.get(name)
-    if not isinstance(value, str):
-        return b""
-    kind = fields.get(name)
     try:
-        if kind == "string":
-            return value.encode("utf-8")
-        if kind == "[]uint8":
-            return base64.b64decode(value, validate=True)
+        return required_bytes(record, fields, name)
     except ValueError:
-        pass
-    return b""
+        return b""
+
+
+def required_bytes(record, fields, name):
+    value = record.get(name)
+    if isinstance(value, str):
+        if fields.get(name) == "string":
+            return value.encode("utf-8")
+        if fields.get(name) == "[]uint8":
+            return base64.b64decode(value, validate=True)
+    raise ValueError
 
 
 @dataclass(repr=False)
@@ -144,6 +146,84 @@ def report_missing_identity(records):
     )
 
 
+class ValidationError(Exception):
+    """Only fixed guidance may be displayed to the user."""
+
+
+def validate_pairings(records):
+    """Check a reduced export for new sensor setup without contacting any devices."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    except ImportError:
+        raise ValidationError(
+            "Local validation needs the cryptography package. Install it in the Python environment running this tool."
+        ) from None
+
+    controllers = {}
+    accessories = {}
+    candidate_count = accessory_count = 0
+    ambiguous_mismatch = False
+    for record in records:
+        fields = pairing_fields(record)
+        labels = {declared_bytes(record, fields, name).partition(b":")[0] for name in ("svce", "labl", "desc")}
+        accessory_label = ACCESSORY_LABEL in labels
+        controller_label = bool(labels & CONTROLLER_LABELS)
+        account = required_bytes(record, fields, "acct")
+        value = required_bytes(record, fields, "v_Data")
+        text_pair = TEXT_CONTROLLER.fullmatch(value)
+        if text_pair:
+            value = bytes.fromhex(value.replace(b"+", b"").decode("ascii"))
+        elif accessory_label and TEXT_ACCESSORY.fullmatch(value):
+            value = bytes.fromhex(value.decode("ascii"))
+        if len(value) == 64:
+            candidate_count += 1
+            if candidate_count > 64:
+                raise ValidationError("More than 64 controller candidates. Select fewer pairing records.")
+            public = Ed25519PrivateKey.from_private_bytes(value[32:]).public_key()
+            if public.public_bytes(Encoding.Raw, PublicFormat.Raw) != value[:32]:
+                if text_pair or (controller_label and not accessory_label):
+                    raise ValidationError(KEY_MISMATCH)
+                # Some accessories and metadata also occupy 64 bytes. Match the HA importer.
+                ambiguous_mismatch |= not accessory_label
+                continue
+            identifier = checked_identifier(account)
+            if controllers.setdefault(identifier, value) != value:
+                raise ValidationError(CONFLICT)
+        elif len(value) == 32:
+            accessory_count += 1
+            if accessory_count > 64:
+                raise ValidationError("More than 64 accessory records. Select fewer pairing records.")
+            identifier = checked_identifier(account)
+            pin = (identifier, value)
+            if accessories.setdefault(identifier.lower(), pin) != pin:
+                raise ValidationError(CONFLICT)
+        elif controller_label and not accessory_label:
+            raise ValidationError("Unsupported controller key format (irestore_unsupported_key_format). Export again.")
+    if not controllers:
+        if ambiguous_mismatch:
+            raise ValidationError(KEY_MISMATCH)
+        raise ValidationError(
+            "No usable controller (irestore_no_controller). Try another administrator backup from the same Apple Home."
+        )
+    if not accessories:
+        raise ValidationError(
+            "No accessory keys for new devices. Include the paired accessory records for your HomePods."
+        )
+    return len(controllers), len(accessories)
+
+
+KEY_MISMATCH = "Controller keys do not match (irestore_controller_key_mismatch). Try a fresh encrypted backup."
+CONFLICT = "Conflicting pairing records (irestore_conflicting_records). Try a fresh export from one backup."
+
+
+def checked_identifier(account):
+    identifier = account.decode("utf-8")
+    if not identifier or len(identifier) > 256 or any(ord(char) < 32 for char in identifier):
+        raise ValueError
+    return identifier
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Make a smaller irestore export in the same private local folder as the original. "
@@ -155,6 +235,11 @@ def main():
         type=Path,
         help="use controller candidates from a second authorised irestore export of the same Apple Home "
         "only when the source has none. Home Assistant verifies the keys and permissions.",
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="check key pairs and accessory records for new devices before writing (requires cryptography)",
     )
     args = parser.parse_args()
     source = args.source
@@ -188,7 +273,7 @@ def main():
                 )
                 return 1
             selected = [*primary.selected, *supplement.controller_candidates]
-        elif not primary.controller_candidates:
+        elif not primary.controller_candidates and not args.validate:
             report_missing_identity(primary)
             return 1
         content = json.dumps({"General": selected}, separators=(",", ":")).encode("utf-8")
@@ -202,6 +287,22 @@ def main():
     if len(content) > MAX_IMPORT_BYTES:
         print("The HomeKit records still exceed 6 MiB. Select the records for the intended HomePods.", file=sys.stderr)
         return 1
+
+    if args.validate:
+        try:
+            controllers, accessories = validate_pairings(selected)
+        except ValidationError as error:
+            report_export_gaps(primary)
+            print(error, file=sys.stderr)
+            return 1
+        except (ValueError, KeyError, TypeError):
+            print(
+                "Invalid pairing data (irestore_invalid_records). Export the original backup again.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Verified controller key pairs: {controllers}. Unique accessory records: {accessories}.")
+        print("Home Assistant still needs to check device matches, connectivity and administrator permissions.")
 
     try:
         output = NamedTemporaryFile(dir=source.parent, prefix="homepod-irestore-", suffix=".json", delete=False)
