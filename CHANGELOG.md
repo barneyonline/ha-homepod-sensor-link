@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### ✨ New features
 
+- HomePod device information now shows reported firmware and hardware revisions when available. The existing Sensor access entity reports `temperature_active` and `humidity_active` as attributes. Missing or expired activity readings appear as unknown and do not affect access status or pairing recovery.
 - The local irestore reducer now accepts `--validate` to check controller key pairs and accessory records before writing a reduced export for new devices. This optional check requires Python’s `cryptography` package. Home Assistant still verifies device access and administrator permissions.
 
 ### 🐛 Bug fixes

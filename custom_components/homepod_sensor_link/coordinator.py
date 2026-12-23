@@ -36,6 +36,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
+from .accessory import AccessoryInfo, ClimateSample
 from .backend import HomeKitBackend, trace_read, read_stage, read_route
 from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
@@ -427,8 +428,8 @@ class Runtime:
         self.coordinator.data = self.engine.snapshot()
         self.coordinator.async_update_listeners()
 
-    def retry_status_signal(self, key: str) -> str:
-        return f"{DOMAIN}_retry_status_{self.entry.entry_id}_{key}"
+    def status_signal(self, key: str) -> str:
+        return f"{DOMAIN}_status_{self.entry.entry_id}_{key}"
 
     async def _check_new_devices(self, keys: set[str]) -> None:
         if self.hass.state != CoreState.running:
@@ -442,6 +443,7 @@ class Runtime:
 
     def publish(self, target: Target, values: Readings) -> None:
         key = target["entry_id"]
+        previous = self.readings.get(key)
         self.readings[key] = (dt_util.utcnow(), values)
         self._cancel_expiry(key)
         self._expiry[key] = self.hass.loop.call_later(READING_LIFETIME, self._expire_reading, key)
@@ -449,6 +451,35 @@ class Runtime:
         # last_reported timestamps. The final coordinator update publishes
         # health/inventory once, without an inventory-wide broadcast per read.
         self._report_measurements(key)
+        # Another device may stall the poll past the old sample's expiry.
+        info = self._sample_info(self.readings[key])
+        if self._sample_info(previous).activity != info.activity:
+            async_dispatcher_send(self.hass, self.status_signal(key))
+        try:
+            self._update_revisions(key, info)
+        except Exception:
+            _LOGGER.debug("Unable to update optional accessory revisions")
+
+    def accessory_info(self, key: str) -> AccessoryInfo:
+        return self._sample_info(self.fresh_reading(key))
+
+    @staticmethod
+    def _sample_info(sample: tuple[datetime, Readings] | None) -> AccessoryInfo:
+        if sample and isinstance(sample[1], ClimateSample):
+            return sample[1].info
+        return AccessoryInfo()
+
+    def _update_revisions(self, key: str, info: AccessoryInfo) -> None:
+        if not (info.firmware or info.hardware):
+            return
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device_by_identifier((DOMAIN, key), self.entry.entry_id)
+        if device is None:
+            return
+        sw = info.firmware or device.sw_version
+        hw = info.hardware or device.hw_version
+        if (sw, hw) != (device.sw_version, device.hw_version):
+            registry.async_update_device(device.id, sw_version=sw, hw_version=hw)
 
     def _cancel_expiry(self, key: str) -> None:
         if timer := self._expiry.pop(key, None):
@@ -458,14 +489,18 @@ class Runtime:
         # This must run even when a poll is stalled holding the engine lock.
         self._expiry.pop(key)
         self.readings.pop(key)
+        self._notify_reading_removed(key)
+
+    def _notify_reading_removed(self, key: str) -> None:
         self._report_measurements(key)
+        async_dispatcher_send(self.hass, self.status_signal(key))
 
     def discard_startup_readings(self) -> None:
         keys = tuple(self.readings)
         self.readings.clear()
         for key in keys:
             self._cancel_expiry(key)
-            self._report_measurements(key)
+            self._notify_reading_removed(key)
 
     def _report_measurements(self, key: str) -> None:
         for listener in tuple(self.measurement_listeners.get(key, ())):
@@ -813,7 +848,7 @@ class Runtime:
             finally:
                 self._state_dirty = True
                 self.coordinator.data[key] = state.public()
-                async_dispatcher_send(self.hass, self.retry_status_signal(key))
+                async_dispatcher_send(self.hass, self.status_signal(key))
                 if state.blocked:
                     pending_blocks.add(key)
                     save = asyncio.create_task(save_blocks())
@@ -951,6 +986,7 @@ class Runtime:
             {
                 "device": index,
                 **state,
+                **self.accessory_info(key).activity,
                 "onboarding": self.records[key]["phase"],
                 "onboarding_error": self.records[key].get("error"),
                 "automatic_recovery": self.records[key]["target"].get("recovery", True),

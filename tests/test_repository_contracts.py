@@ -13,6 +13,7 @@ import yaml
 from scripts.check_repository import check
 from scripts.run_tests import load_validation_config
 from scripts.validate_quality_scale import validate
+from custom_components.homepod_sensor_link.accessory import AccessoryInfo
 from custom_components.homepod_sensor_link.sensor import RecoveryStatus, PARALLEL_UPDATES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,10 @@ class RepositoryContractTests(unittest.TestCase):
         strings = json.loads((COMPONENT / "strings.json").read_text())
         labels = strings["entity"]["sensor"]["sensor_access"]["state"]
         diagnostic = RecoveryStatus(
-            SimpleNamespace(coordinator=SimpleNamespace(data={}), records={"key": {}}), {"entry_id": "key"}
+            SimpleNamespace(
+                coordinator=SimpleNamespace(data={}), records={"key": {}}, accessory_info=lambda _: AccessoryInfo()
+            ),
+            {"entry_id": "key"},
         )
         self.assertEqual(set(labels), set(diagnostic.options))
         self.assertEqual(diagnostic.device_class, "enum")
