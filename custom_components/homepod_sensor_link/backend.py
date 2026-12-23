@@ -28,10 +28,10 @@ from aiohomekit.exceptions import (
     UnpairedError,
 )
 from aiohomekit.zeroconf import HAP_TYPE_TCP, HomeKitService
-from aiohomekit.uuid import normalize_uuid
 from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .accessory import ClimateSample, parse_inventory
 from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, PairingFingerprint, canonical
 
 
@@ -56,7 +56,6 @@ def trace_read() -> Iterator[None]:
 
 # aiohomekit reports a List Pairings permission denial as UnpairedError.
 ListPairingsPermissionDenied = UnpairedError
-_SENSOR_TYPES = {normalize_uuid("10"): "humidity", normalize_uuid("11"): "temperature"}
 
 
 class AccessoryIdMismatch(SafetyFailure):
@@ -270,13 +269,7 @@ class HomeKitBackend:
         async with self.session(target, source=source) as pairing:
             read_stage.set("sensor_inventory")
             accessories = await pairing.list_accessories_and_characteristics()
-            characteristics = {}
-            for accessory in accessories:
-                for service in accessory["services"]:
-                    for item in service["characteristics"]:
-                        kind = _SENSOR_TYPES.get(normalize_uuid(item["type"]))
-                        if kind is not None and "pr" in item.get("perms", []):
-                            characteristics[(accessory["aid"], item["iid"])] = kind
+            characteristics, info = parse_inventory(accessories)
             if set(characteristics.values()) != {"humidity", "temperature"}:
                 raise SafetyFailure("sensor_layout_changed")
             read_stage.set("sensor_read")
@@ -292,6 +285,8 @@ class HomeKitBackend:
             if len(characteristics) != 2:
                 raise SafetyFailure("ambiguous_sensor_layout")
             readings = {kind: values[key]["value"] for key, kind in characteristics.items()}
+            if not source:
+                readings = ClimateSample(readings, info)
             read_stage.set("cleanup")
         if not source and target.get("expected_pairings"):
             # Preserve the failing session's route. Restore the sensor route

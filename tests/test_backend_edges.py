@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from custom_components.homepod_sensor_link.accessory import AccessoryInfo, ClimateSample
 from custom_components.homepod_sensor_link.backend import HomeKitBackend, trace_read, read_stage, read_route
 from custom_components.homepod_sensor_link.engine import (
     SafetyFailure,
@@ -16,6 +17,7 @@ from custom_components.homepod_sensor_link.engine import (
 )
 from custom_components.homepod_sensor_link.audit import RecoveryAudit
 from test_recovery import fixture
+from test_accessory import climate_services
 
 
 class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +54,23 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
                 ],
             }
         ]
+
+    async def test_optional_diagnostics_do_not_change_required_reads_or_use_admin(self):
+        session = self.backend.session = Mock(wraps=self.backend.session)
+        self.pairing.list_accessories_and_characteristics.return_value = [{"aid": 1, "services": climate_services()}]
+        required = {(1, 5): {"value": 42}, (1, 3): {"value": 21}}
+        self.pairing.get_characteristics.side_effect = [required, required]
+        sample = await self.backend.read_ha(self.target)
+        self.assertIsInstance(sample, ClimateSample)
+        self.assertEqual(sample, {"temperature": 21, "humidity": 42})
+        self.assertEqual(
+            sample.info, AccessoryInfo(firmware="2.3.4", hardware="2", temperature_active=True, humidity_active=False)
+        )
+        self.assertNotIsInstance(await self.backend.read_ha(self.target, source=True), ClimateSample)
+        self.assertEqual([call.kwargs["source"] for call in session.call_args_list], [False, True])
+        calls = self.pairing.get_characteristics.await_args_list
+        self.assertEqual([set(call.args[0]) for call in calls], [set(required), set(required)])
+        self.pairing.add_pairing.assert_not_awaited()
 
     async def test_fresh_sensor_layout_values_and_ambiguous_measurements_fail_closed(self):
         self.pairing.list_accessories_and_characteristics.return_value = []

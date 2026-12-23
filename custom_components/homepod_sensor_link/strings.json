@@ -204,6 +204,14 @@
       },
       "sensor_access": {
         "name": "Sensor access",
+        "state_attributes": {
+          "temperature_active": {
+            "name": "Temperature sensor active"
+          },
+          "humidity_active": {
+            "name": "Humidity sensor active"
+          }
+        },
         "state": {
           "starting": "Starting",
           "healthy": "Healthy",

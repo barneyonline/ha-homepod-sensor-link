@@ -23,3 +23,9 @@ class DeviceSensor(CoordinatorEntity, SensorEntity):
                 "model": "HomePod Sensor Link",
             }
         )
+
+        info = runtime.accessory_info(self.key)
+        if info.firmware:
+            self._attr_device_info.sw_version = info.firmware
+        if info.hardware:
+            self._attr_device_info.hw_version = info.hardware

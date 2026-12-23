@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import device_registry as dr
 
 from custom_components.homepod_sensor_link import onboarding, ui, sensor
+from custom_components.homepod_sensor_link.accessory import AccessoryInfo
 from custom_components.homepod_sensor_link.credentials import validate_target
 from custom_components.homepod_sensor_link.engine import SafetyFailure
 from custom_components.homepod_sensor_link.importer import parse_export
@@ -145,6 +146,7 @@ class BoundaryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         native = {"entry_id": "native"}
         runtime = SimpleNamespace(
             targets=[self.target, native],
+            accessory_info=lambda _: AccessoryInfo(),
             records={self.key: self.record, "native": {"name": "Native", "phase": "active"}},
             coordinator=SimpleNamespace(data={}, async_add_listener=Mock()),
             engine=SimpleNamespace(states={self.key: DeviceState()}),
