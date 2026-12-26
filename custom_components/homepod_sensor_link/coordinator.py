@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any, cast
 from .repairs import create_issue
 from .models import Data, Target, Record, Snapshot, Readings, Backend, ProvisioningBackend
-from collections.abc import Callable, Awaitable, Sequence
+from collections.abc import AsyncIterator, Callable, Awaitable, Sequence
+from contextlib import asynccontextmanager
 from functools import partial
 from time import monotonic
 from homeassistant.core import HomeAssistant
@@ -37,7 +38,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
 from .accessory import AccessoryInfo, ClimateSample
-from .backend import HomeKitBackend, trace_read, read_stage, read_route
+from .backend import HomeKitBackend, trace_read, read_stage, read_route, session_rejected
 from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
 from .engine import (
@@ -224,6 +225,8 @@ class Runtime:
         self.pending_tasks: dict[str, asyncio.Task[None]] = {}
         self.preflight_task: asyncio.Task[None] | None = None
         self._state_dirty = False
+        self._block_save_pending = False
+        self._checkpoint_lock = asyncio.Lock()
         self.name_refresh_task: asyncio.Task[None] | None = None
         self.cancel_name_retry: Callable[[], None] | None = None
         self._startup_samples: dict[str, _StartupSample] = {}
@@ -600,43 +603,56 @@ class Runtime:
         handoff_checkpoint: Snapshot | None = None
         forwarding_started = False
 
+        def peers_pending() -> bool:
+            current = asyncio.current_task()
+            return any(task is not current and not task.done() for task in probes)
+
         async def probe(target: Target) -> str:
             nonlocal handoff_checkpoint, forwarding_started
             state = self.engine.states[target["entry_id"]]
             if state.blocked:
                 return "blocked"
             state.begin_startup(self.engine.clock())
-            try:
-                await self.read_target(target)
-            except AuthenticationFailure:
-                state.status = "authentication_failed"
-            except SafetyFailure:
-                state.status, state.blocked, state.reason = "blocked", True, "identity_validation_failed"
-                self._state_dirty = True
-                await self.notify(target, state, False)
-            except Exception:
-                state.status, state.auth_failures, state.auth_since = "unreachable", 0, None
-            else:
-                self._startup_samples[target["entry_id"]] = _StartupSample(
-                    deepcopy(target),
-                    self.readings[target["entry_id"]][0],
-                    self.hass.loop.time(),
-                )
-                if handoff is not None and not forwarding_started:
-                    forwarding_started = True
-                    await handoff.forward_platforms()
-                    current = asyncio.current_task()
-                    if any(task is not current and not task.done() for task in probes):
-                        # Keep forwarding and the initial journal write inside
-                        # setup's rollback boundary before handing off the peers.
+            async with self._guard_identity(target["entry_id"]) as checkpoint:
+                try:
+                    await self.read_target(target)
+                except AuthenticationFailure:
+                    state.status = "authentication_failed"
+                    return state.status
+                except SafetyFailure:
+                    state.block_identity()
+                    self._state_dirty = True
+                    # Discovery can reject an identity before a session exists.
+                    # The final probe already has a batch checkpoint below.
+                    if peers_pending():
+                        checkpoint()
+                    await self.notify(target, state, False)
+                    return state.status
+                except Exception:
+                    state.status, state.auth_failures, state.auth_since = "unreachable", 0, None
+                    return state.status
+            self._startup_samples[target["entry_id"]] = _StartupSample(
+                deepcopy(target),
+                self.readings[target["entry_id"]][0],
+                self.hass.loop.time(),
+            )
+            if handoff is not None and not forwarding_started:
+                forwarding_started = True
+                await handoff.forward_platforms()
+                if peers_pending():
+                    # Keep forwarding and the initial journal write inside
+                    # setup's rollback boundary before handing off the peers.
+                    # An older handoff write must never overtake a peer's block
+                    # when setup is cancelled during storage cleanup.
+                    async with self._checkpoint_lock:
                         snapshot = self.engine.snapshot()
                         await self.save_state(snapshot)
                         handoff_checkpoint = snapshot
-                        handoff.ready.set_result(None)
-                return "verified"
-            return state.status
+                    handoff.ready.set_result(None)
+            return "verified"
 
         async with self.engine.lock:
+            self.coordinator.data = dict(self.coordinator.data)
             try:
                 try:
                     async with asyncio.TaskGroup() as group:
@@ -806,6 +822,7 @@ class Runtime:
 
     async def _retry_reads(self, keys: set[str], start: float) -> None:
         """Retry a failed poll without resetting the five-minute coordinator timer."""
+        attempted = False
         try:
             for offset in RETRY_OFFSETS:
                 # Never replay overdue slots or queue behind another check.
@@ -818,44 +835,77 @@ class Runtime:
                 async with self.engine.lock:
                     keys = self._retry_candidates(keys)
                     if not keys or not self.engine.is_active():
-                        return
+                        break
                     await self._retry_batch(keys)
+                    attempted = True
                     keys = self._retry_candidates(keys)
-                    if self._state_dirty and (not keys or offset == RETRY_OFFSETS[-1]):
-                        await self.save_state(self.engine.snapshot())
                     if not keys:
-                        return
+                        break
+            # Even if the final read slot was missed, flush completed work.
+            # Only the journal can wait for the lock, never a late network read.
+            if attempted:
+                async with self.engine.lock:
+                    if self._state_dirty:
+                        await self.save_state(self.engine.snapshot())
         except Exception:
             self._report_check_failure()
 
+    def _publish_status(self, key: str) -> None:
+        status = self.engine.states[key].public()
+        if self.coordinator.data.get(key) != status:
+            self.coordinator.data[key] = status
+            async_dispatcher_send(self.hass, self.status_signal(key))
+
+    async def _save_blocks(self) -> None:
+        # A block discovered during a write needs its own later snapshot.
+        async with self._checkpoint_lock:
+            if self._block_save_pending:
+                self._block_save_pending = False
+                await self.save_state(self.engine.snapshot())
+
+    @asynccontextmanager
+    async def _guard_identity(self, key: str) -> AsyncIterator[Callable[[], None]]:
+        """Start one checkpoint per rejected read, even if shutdown stalls."""
+        save: asyncio.Task[None] | None = None
+        state = self.engine.states[key]
+
+        def checkpoint() -> None:
+            nonlocal save
+            if save is None:
+                self._state_dirty = True
+                self._block_save_pending = True
+                save = asyncio.create_task(self._save_blocks())
+                self._report_measurements(key)
+            # An early rejection can gain completion diagnostics after cleanup.
+            self._publish_status(key)
+
+        def reject() -> None:
+            state.block_identity()
+            checkpoint()
+            self._notify_access_status(key, state, False)
+
+        token = session_rejected.set(reject)
+        try:
+            yield checkpoint
+        finally:
+            session_rejected.reset(token)
+            if save is not None:
+                await self._drain_checkpoint(save)
+
     async def _retry_batch(self, keys: set[str]) -> None:
         """Publish each result as it arrives, without waiting on slower peers."""
-        pending_blocks: set[str] = set()
-        checkpoint_lock = asyncio.Lock()
-
-        async def save_blocks() -> None:
-            # Simultaneous blocks can share one snapshot. Blocks observed during
-            # a write need a subsequent snapshot before the batch can return.
-            async with checkpoint_lock:
-                if pending_blocks:
-                    pending_blocks.clear()
-                    await self.save_state(self.engine.snapshot())
 
         async def retry(key: str) -> None:
             state = self.engine.states[key]
-            try:
-                await self.engine.check_target(self.records[key]["target"], read_only=True)
-            finally:
-                self._state_dirty = True
-                self.coordinator.data[key] = state.public()
-                async_dispatcher_send(self.hass, self.status_signal(key))
-                if state.blocked:
-                    pending_blocks.add(key)
-                    save = asyncio.create_task(save_blocks())
-                    try:
-                        self._report_measurements(key)
-                    finally:
-                        await self._drain_checkpoint(save)
+            async with self._guard_identity(key) as checkpoint:
+                try:
+                    await self.engine.check_target(self.records[key]["target"], read_only=True)
+                finally:
+                    self._state_dirty = True
+                    if state.blocked:
+                        checkpoint()
+                    else:
+                        self._publish_status(key)
 
         # Keep previously published coordinator snapshots isolated.
         self.coordinator.data = dict(self.coordinator.data)
@@ -1149,7 +1199,9 @@ class Runtime:
             raise deferred_error
 
     async def notify(self, target: Target, state: DeviceState, recovered: bool) -> None:
-        key = target["entry_id"]
+        self._notify_access_status(target["entry_id"], state, recovered)
+
+    def _notify_access_status(self, key: str, state: DeviceState, recovered: bool) -> None:
         signature = (state.status, state.reason, state.repairs)
         if self.notifications.get(key) == signature:
             return

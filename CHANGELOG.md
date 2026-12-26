@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- Startup and retry checks now save confirmed identity failures and mark readings unavailable even if a connection stalls or is cancelled during cleanup. Completed retry diagnostics are saved when the final retry window is missed.
 
 ### 🔧 Improvements
 

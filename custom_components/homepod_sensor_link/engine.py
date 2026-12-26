@@ -107,6 +107,9 @@ class DeviceState:
     recovery_status: str = "not_checked"
     recovery_error: str | None = None
 
+    def block_identity(self) -> None:
+        self.blocked, self.status, self.reason = True, "blocked", "identity_validation_failed"
+
     def begin_startup(self, now: float) -> None:
         """Keep the original start across HA retries until publication succeeds."""
         if self.startup_since is None:
@@ -357,7 +360,7 @@ class RecoveryEngine:
                 state.auth_since = now
             state.status = "authentication_failed"
         except SafetyFailure:
-            state.blocked, state.status, state.reason = True, "blocked", "identity_validation_failed"
+            state.block_identity()
             await self.notify(target, state, False)
             return
         except Exception as error:
@@ -367,11 +370,11 @@ class RecoveryEngine:
             while trace is not None and trace.tb_next is not None:
                 trace = trace.tb_next
             state.last_error_type = read_error_type(error)
-            state.last_error_location = (
-                f"{PurePath(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}:{trace.tb_frame.f_code.co_name}"
-                if trace is not None
-                else None
-            )
+            if trace is None:
+                state.last_error_location = None
+            else:
+                code = trace.tb_frame.f_code
+                state.last_error_location = f"{PurePath(code.co_filename).name}:{trace.tb_lineno}:{code.co_name}"
             state.status, state.reason = "unreachable", "discovery_or_read_failed"
             state.auth_since, state.auth_failures = None, 0
             if state.last_verified is None or now - state.last_verified >= GRACE:

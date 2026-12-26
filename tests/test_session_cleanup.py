@@ -122,3 +122,14 @@ class SessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state.last_error_location)
         self.assertNotIn("sensitive test payload", str(engine.snapshot()))
         self.assertEqual(state.auth_failures, 0)
+
+    async def test_missing_traceback_clears_previous_error_location(self):
+        class NoTracebackError(OSError):
+            __traceback__ = None
+
+        self.backend.read_ha = AsyncMock(side_effect=NoTracebackError())
+        engine = RecoveryEngine([self.target], self.backend, AsyncMock(), AsyncMock(), AsyncMock(), lambda: 0)
+        state = engine.states[self.target["entry_id"]]
+        state.last_error_location = "previous.py:1:read"
+        await engine.check_all()
+        self.assertIsNone(state.last_error_location)
