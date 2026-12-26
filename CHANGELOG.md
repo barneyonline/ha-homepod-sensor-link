@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
-- None
+- Removed the bundled macOS keychain extractor. The wizard can still restore settings and convert existing dumps.
 
 ### ✨ New features
 

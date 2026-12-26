@@ -201,13 +201,12 @@ finish() {
 run_wizard() {
   # Never trace credentials, including when the caller starts Bash with -x/-v.
   set +x +v
-  TOTAL_STAGES=5
-  local hsl_mode="${1:-}" hsl_python hsl_helper hsl_script hsl_phase hsl_build hsl_developer hsl_certificate hsl_source
+  TOTAL_STAGES=1
+  local hsl_mode="${1:-}" hsl_python hsl_helper hsl_script hsl_phase
   local hsl_directory="$HOME/HomePodSensorLink-Export"
   if [[ "$hsl_mode" == --help ]]; then
     printf '%s\n' 'Usage: bash scripts/macos_homekit_wizard.sh [--restore | --help]' \
-      'Run in Terminal on an Apple silicon Mac; rerun the same command after each reboot.' \
-      'The script builds the bundled Swift helper without downloading packages; signing and export require confirmation.' \
+      'Recovery only. Finish an existing export in Terminal on an Apple silicon Mac.' \
       'Security changes and restarts are manual. --restore prints the saved restoration steps.' \
       'Private files stay in ~/HomePodSensorLink-Export. Never share this folder.'
     return
@@ -255,96 +254,11 @@ run_wizard() {
     exit 0
   fi
 
-  banner 'HomePod Sensor Link: macOS key export'
-  stage 'Prerequisites and build'
   if [[ "$hsl_phase" == new ]]; then
-    "$hsl_python" "$hsl_helper" initial "$hsl_directory"
-    say 'Use the Apple Account that manages your HomePods. Confirm they are visible in Home.'
-    say 'This experimental route temporarily requires SIP and AMFI to be disabled by you.'
-    say 'Use the manual wiki guide for managed Macs or custom security policies.'
-    open_url 'https://github.com/barneyonline/ha-homepod-sensor-link/wiki/Credential-Extraction'
-    step 'Install Xcode or its Command Line Tools. A valid Apple Development signing certificate is also required.'
-    step 'To create a certificate in Xcode: Settings → Accounts → Manage Certificates → + → Apple Development.'
-    confirm 'Ready to compile the bundled helper locally, with normal protections enabled?' || exit 1
-    hsl_developer="${DEVELOPER_DIR:-$(/usr/bin/xcode-select -p)}"
-    if [[ ! -d "$hsl_developer" ]]; then
-      warn 'Select the installed Xcode or Command Line Tools, then rerun.'
-      exit 1
-    fi
-    if [[ -e "$hsl_directory/tool-source.txt" || -L "$hsl_directory/tool-source.txt" ]]; then
-      warn 'A tool exists without a saved snapshot. Keep protections enabled and use the manual guide.'
-      exit 1
-    fi
-    if [[ -e "$hsl_directory/homekit-keys.txt" || -L "$hsl_directory/homekit-keys.txt" ]]; then
-      warn 'An existing key dump would conflict with this run. Keep protections enabled and use the manual guide.'
-      exit 1
-    fi
-    hsl_build=$(mktemp -d "$hsl_directory/build.XXXXXX")
-    say 'Building from this checkout with Apple frameworks. Build output stays in the private build folder.'
-    if ! DEVELOPER_DIR="$hsl_developer" sh "$(dirname "$hsl_script")/build_macos_homekit.sh" \
-      "$hsl_build/HomeKitExport" > "$hsl_build/build.txt" 2>&1; then
-      warn 'Build failed. Keep protections enabled. Check the private build.txt for compiler or SDK errors.'
-      exit 1
-    fi
-    (set -o noclobber; printf '%s\n' "$hsl_build/HomeKitExport" > "$hsl_directory/tool-source.txt")
-  else
-    say 'The prepared tool and original-settings snapshot are retained from your earlier run.'
+    warn 'No previous export found. Direct macOS extraction has been removed.'
+    exit 1
   fi
-
-  stage 'Save original security settings'
-  if [[ "$hsl_phase" == new ]]; then
-    "$hsl_python" "$hsl_helper" snapshot "$hsl_directory"
-    say 'Original boot arguments saved privately, including whether the variable was absent.'
-  else
-    say 'Using the original snapshot. It will not be replaced during later runs.'
-  fi
-
-  stage 'Manual security changes and reboots'
-  if [[ "$hsl_phase" == new ]]; then
-    step 'Shut down. Hold the power button for Options → Continue and authenticate.'
-    step 'In Recovery, open Utilities → Terminal and run these two commands:'
-    say 'csrutil disable'
-    say 'reboot'
-    step 'Back in normal macOS Terminal, run the following command, then restart again:'
-    "$hsl_python" "$hsl_helper" enable "$hsl_directory"
-    say 'After that second restart, rerun this exact wizard command:'
-    printf '  bash %q\n' "$hsl_script"
-    exit 0
-  fi
-  if [[ "$hsl_phase" == extract ]]; then
-    "$hsl_python" "$hsl_helper" check-extract "$hsl_directory"
-    say 'SIP is disabled and the temporary AMFI argument is present in the running kernel.'
-  else
-    say 'Extraction was attempted earlier. Continue directly to restoring protections.'
-  fi
-
-  stage 'Export the HomeKit group privately'
-  if [[ "$hsl_phase" == extract ]]; then
-    hsl_source=$("$hsl_python" "$hsl_helper" source "$hsl_directory") || {
-      printf '%s\n' "$hsl_source" >&2
-      exit 1
-    }
-    step 'In Keychain Access, copy the complete name of your valid Apple Development certificate.'
-    ask hsl_certificate 'Certificate name (not a key):'
-    [[ -n "$hsl_certificate" ]] || exit 1
-    confirm 'Sign the bundled helper with this certificate, then export com.apple.hap.pairing privately?' || exit 1
-    # Record restoration as the next task before invoking the bundled helper.
-    "$hsl_python" "$hsl_helper" extracted "$hsl_directory"
-    if ! (
-      set -o noclobber
-      /usr/bin/codesign --force --sign "$hsl_certificate" --entitlements "$hsl_source/HomeKitExport.entitlements" \
-        "$hsl_source/homekit-export" > "$hsl_source/signing.txt" 2>&1 &&
-      /usr/bin/codesign --verify --strict "$hsl_source/homekit-export" >> "$hsl_source/signing.txt" 2>&1 &&
-      "$hsl_source/homekit-export" --export-hap > "$hsl_directory/homekit-keys.txt" 2>&1
-    ); then
-      warn 'Extraction did not complete. Restore protections now, then inspect the private dump locally.'
-      exit 1
-    fi
-    say 'The process exited. This alone does not confirm that usable keys were found.'
-    say 'Restore protections using the instructions below, then rerun this wizard.'
-    exit 0
-  fi
-
+  banner 'HomePod Sensor Link: recover a previous export'
   stage 'Verify restoration and prepare the selected import'
   "$hsl_python" "$hsl_helper" check-restored "$hsl_directory"
   say 'SIP and the original boot arguments are restored; the running kernel has no AMFI override.'
@@ -352,7 +266,7 @@ run_wizard() {
     "$hsl_python" "$hsl_helper" result "$hsl_directory"
   else
     [[ -s "$hsl_directory/homekit-keys.txt" && ! -L "$hsl_directory/homekit-keys.txt" ]] || {
-      warn 'No private dump is available. Protections are restored; use the manual extraction guide.'
+      warn 'No private dump is available. Protections are restored. See the irestore guide.'
       exit 1
     }
     say 'The wizard will read the private dump automatically and show identifiers for selection. Keys stay hidden.'
