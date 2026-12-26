@@ -14,7 +14,6 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 import ipaddress
-import math
 import sys
 
 from aiohomekit.controller.ip.pairing import IpPairing
@@ -31,9 +30,10 @@ from aiohomekit.zeroconf import HAP_TYPE_TCP, HomeKitService
 from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .accessory import ClimateSample, parse_inventory
+from .accessory import ClimateSample, measurement_value, parse_inventory
 from .engine import (
     AuthenticationFailure,
+    IncompleteSample,
     SafetyFailure,
     RecoveryPaused,
     PairingFingerprint,
@@ -302,21 +302,14 @@ class HomeKitBackend:
             read_stage.set("sensor_inventory")
             accessories = await pairing.list_accessories_and_characteristics()
             characteristics, info = parse_inventory(accessories)
-            if set(characteristics.values()) != {"humidity", "temperature"}:
-                raise SafetyFailure("sensor_layout_changed")
             read_stage.set("sensor_read")
             values = await pairing.get_characteristics(characteristics)
-            if any(
-                k not in values
-                or values[k].get("status", 0) != 0
-                or type(values[k].get("value")) not in (int, float)
-                or not math.isfinite(values[k]["value"])
-                for k in characteristics
-            ):
-                raise OSError("sensor_read_failed")
-            if len(characteristics) != 2:
-                raise SafetyFailure("ambiguous_sensor_layout")
-            readings = {kind: values[key]["value"] for key, kind in characteristics.items()}
+            readings: Readings = {}
+            for key, kind in characteristics.items():
+                value = measurement_value(values.get(key), kind)
+                if value is None:
+                    raise IncompleteSample("sensor_read_failed")
+                readings[kind] = value
             if not source:
                 readings = ClimateSample(readings, info)
             read_stage.set("cleanup")

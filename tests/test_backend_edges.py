@@ -84,6 +84,8 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
             {(1, 2): {"value": True}, (1, 3): {"value": 20}},
             {(1, 2): {"value": 40, "status": -1}, (1, 3): {"value": 20}},
             {(1, 2): {"value": float("nan")}, (1, 3): {"value": 20}},
+            {(1, 2): {"value": 101}, (1, 3): {"value": 20}},
+            {(1, 2): {"value": 40}, (1, 3): {"value": -271}},
         ):
             self.pairing.get_characteristics.return_value = values
             with self.assertRaises(OSError):

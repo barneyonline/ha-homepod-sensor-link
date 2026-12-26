@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import EntityPlatform, async_get_plat
 from homeassistant.helpers.start import async_at_started
 
 from custom_components import homepod_sensor_link as integration
-from custom_components.homepod_sensor_link import coordinator as runtime_module
+from custom_components.homepod_sensor_link import coordinator as runtime_module, events
 from custom_components.homepod_sensor_link import config_flow, onboarding, sensor
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
 from custom_components.homepod_sensor_link.provisioning import make_owned
@@ -41,7 +41,7 @@ async def stall_until_cancelled(started):
     await asyncio.Event().wait()
 
 
-class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
+class StartupFixture:
     asyncSetUp = fixtures.OnboardingTests.asyncSetUp
     asyncTearDown = fixtures.OnboardingTests.asyncTearDown
     network_boundary = lifecycle.RuntimeFailureTests.network_boundary
@@ -69,6 +69,26 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         )
         return peer
 
+    def enable_native_sensor_platform(self):
+        (Path(self.directory.name) / "custom_components").symlink_to(Path(integration.__file__).resolve().parents[1])
+        loader.async_setup(self.hass)
+        frame.async_setup(self.hass)
+        self.hass.config.skip_pip = True
+        self.hass.config.components.update({"zeroconf", "http"})
+
+    @contextmanager
+    def native_network_boundary(self):
+        controller = SimpleNamespace(async_start=AsyncMock(), async_stop=AsyncMock())
+        with (
+            patch.object(integration.zeroconf, "async_get_async_instance", AsyncMock()),
+            patch.object(integration, "IpController", return_value=controller),
+            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            patch.object(integration, "async_at_started", return_value=lambda: None),
+        ):
+            yield controller
+
+
+class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
     async def add_sensors(self, config, platform):
         entities = []
         await sensor.async_setup_entry(self.hass, config, entities.extend)
@@ -691,6 +711,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.backend.read_ha.side_effect = read
         with (
+            patch.object(events.EventStream, "listen", side_effect=asyncio.Event().wait),
             self.native_network_boundary(),
             patch.object(integration, "async_at_started", async_at_started),
             patch.object(integration, "discover_devices", AsyncMock(return_value={})),
@@ -1230,24 +1251,6 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.stop()
 
-    def enable_native_sensor_platform(self):
-        (Path(self.directory.name) / "custom_components").symlink_to(Path(integration.__file__).resolve().parents[1])
-        loader.async_setup(self.hass)
-        frame.async_setup(self.hass)
-        self.hass.config.skip_pip = True
-        self.hass.config.components.update({"zeroconf", "http"})
-
-    @contextmanager
-    def native_network_boundary(self):
-        controller = SimpleNamespace(async_start=AsyncMock(), async_stop=AsyncMock())
-        with (
-            patch.object(integration.zeroconf, "async_get_async_instance", AsyncMock()),
-            patch.object(integration, "IpController", return_value=controller),
-            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
-            patch.object(integration, "async_at_started", return_value=lambda: None),
-        ):
-            yield controller
-
     async def prepare_refused_native_rollback(self):
         config = await self.prepare_entry()
         with (
@@ -1678,6 +1681,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         config = await self.prepare_entry()
         self.hass.state = CoreState.not_running
         with (
+            patch.object(events.EventStream, "listen", side_effect=asyncio.Event().wait),
             self.network_boundary(),
             patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
             patch.object(integration, "async_at_started", async_at_started),
@@ -1696,8 +1700,10 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 self.backend.read_ha.assert_awaited_once()
                 self.assertEqual(runtime.readings[self.key][0], sample_time)
                 self.assertEqual(runtime.engine.states[self.key].status, "healthy")
+                self.backend.session = Mock(return_value=AsyncMock())
                 await runtime.coordinator.async_refresh()
-                self.assertEqual(self.backend.read_ha.await_count, 2)
+                self.backend.session.assert_called_once_with(runtime.targets[0])
+                self.backend.read_ha.assert_awaited_once()
                 self.backend.restore_missing.assert_not_awaited()
             finally:
                 await platform.async_reset()

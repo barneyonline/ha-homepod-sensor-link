@@ -205,6 +205,12 @@
       "sensor_access": {
         "name": "Sensor access",
         "state_attributes": {
+          "event_connected": {
+            "name": "Event subscription connected"
+          },
+          "last_event": {
+            "name": "Last sensor event"
+          },
           "temperature_active": {
             "name": "Temperature sensor active"
           },
