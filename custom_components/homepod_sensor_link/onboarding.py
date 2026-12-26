@@ -22,7 +22,7 @@ from homeassistant.components import zeroconf
 from .directed_discovery import HAP_TYPE, discover_hosts
 from .credentials import DOMAIN
 from .backend import HomeKitBackend
-from .names import discover_airplay, confirmed_names
+from .names import discover_airplay, confirmed_names, RelayMatch
 from .vault import Vault
 from . import resolution
 from .resolution import gather_pair, resolve_all
@@ -47,13 +47,16 @@ async def controller_session(hass: HomeAssistant) -> AsyncIterator[tuple[IpContr
 
 
 async def _discover_candidates(
-    hass: HomeAssistant, hosts: list[str] | None = None
+    hass: HomeAssistant, hosts: list[str] | None = None, relay_vetoes: set[str] | None = None
 ) -> tuple[dict[str, Data], dict[str, set[str]]]:
     """Actively browse before resolving, rather than snapshot a partial cache."""
     zc = await zeroconf.async_get_async_instance(hass)
     async with resolution.browse_services(zc.zeroconf, HAP_TYPE) as names:
         if hosts:
-            _, directed = await gather_pair(asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS), discover_hosts(hosts))
+            _, directed = await gather_pair(
+                asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS),
+                discover_hosts(hosts, strict=relay_vetoes is not None, relay_vetoes=relay_vetoes),
+            )
         else:
             directed = []
             await asyncio.sleep(resolution.DISCOVERY_WINDOW_SECONDS)
@@ -96,8 +99,21 @@ async def discover_devices(
     """Only public candidate metadata; pins always come from trusted records."""
     # Browser results may come from HA's cache. Confirm proposed associations
     # from fresh wire replies before using addresses to change a device name.
-    (found, candidates), services = await gather_pair(_discover_candidates(hass, hosts), discover_airplay(hass))
-    names = await confirmed_names(candidates, services, accessories=name_accessories, hint_hosts=hosts or ())
+    relay_vetoes: set[str] | None = set() if name_accessories is not None else None
+    (found, candidates), services = await gather_pair(
+        _discover_candidates(hass, hosts, relay_vetoes), discover_airplay(hass)
+    )
+    relay: dict[str, RelayMatch] | None = {} if name_accessories is not None else None
+    names = await confirmed_names(
+        candidates,
+        services,
+        accessories=name_accessories,
+        hint_hosts=hosts or (),
+        relay=relay,
+        initial_vetoes=relay_vetoes or (),
+    )
+    for identifier, match in (relay or {}).items():
+        found[identifier]["relay_match"] = match
     for identifier, name in names.items():
         found.setdefault(identifier, {}).update(name=name, friendly_name=name)
     return found
@@ -132,3 +148,20 @@ async def refresh_names(
             device = registry.async_get_device_by_identifier((DOMAIN, key), entry_id)
             if device is not None:
                 registry.async_update_device(device.id, name=name)
+
+
+async def verify_relay_matches(
+    records: dict[str, Data], discovered: dict[str, Data], backend: HomeKitBackend
+) -> dict[str, tuple[Data, RelayMatch]]:
+    """Pair Verify only at the existing saved endpoint, never at a new Bonjour hint."""
+
+    async def verify(record: Data) -> tuple[Data, RelayMatch] | None:
+        target = record["target"]
+        candidate = discovered.get(target["accessory_id"].lower(), {})
+        match: RelayMatch | None = candidate.get("relay_match")
+        if match and await backend.verify_saved_endpoint(target, match):
+            return target, match
+        return None
+
+    results = await resolve_all(records.values(), verify, limit=4)
+    return {result[0]["entry_id"]: result for result in results if result is not None}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import cast
-from .models import ReadStage, ReadRoute, Data, Target, Readings, PairingRow
+from .models import RelayEndpoint, ReadStage, ReadRoute, Data, Target, Readings, PairingRow
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from aiohomekit.controller.ip import IpController
@@ -296,6 +296,26 @@ class HomeKitBackend:
                     raise primary_error from None
                 # Cleanup alone is not evidence permitting a pairing write.
                 raise OSError("session_cleanup_failed") from None
+
+    async def verify_saved_endpoint(self, target: Target, endpoint: RelayEndpoint) -> bool:
+        """Authenticate the saved User endpoint without rediscovery or recovery."""
+        if not self.same_endpoint(target, endpoint):
+            return False
+        address, port = endpoint["address"], endpoint["port"]
+        try:
+            async with self._session(target, False, self._endpoint([address], port), 5) as pairing:
+                transport = pairing.connection.transport
+                return transport is not None and transport.get_extra_info("peername") == (address, port)
+        except Exception:
+            # A failed metadata probe never counts towards pairing recovery.
+            return False
+
+    @staticmethod
+    def same_endpoint(target: Target, endpoint: RelayEndpoint) -> bool:
+        pairing = target.get("pairing", {})
+        return bool(
+            pairing.get("AccessoryIP") == endpoint["address"] and pairing.get("AccessoryPort") == endpoint["port"]
+        )
 
     async def read_ha(self, target: Target, source: bool = False) -> Readings:
         async with self.session(target, source=source) as pairing:

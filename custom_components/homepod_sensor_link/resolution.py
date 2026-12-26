@@ -53,12 +53,12 @@ async def browse_services(zc: Zeroconf, service_type: str) -> AsyncIterator[set[
     try:
         yield names
     finally:
-        await close_browser(browser)
+        await finish_cleanup(browser.async_cancel())
 
 
-async def close_browser(browser: AsyncServiceBrowser) -> None:
-    """Finish unregistering the listener even if cancellation arrives mid-close."""
-    cleanup = asyncio.gather(browser.async_cancel(), return_exceptions=True)
+async def finish_cleanup(close: Awaitable[object]) -> None:
+    """Finish releasing discovery resources even if cancellation arrives mid-close."""
+    cleanup = asyncio.gather(close, return_exceptions=True)
     cancellation = await async_drain_future(cleanup)
     if cancellation is not None:
         raise cancellation

@@ -167,7 +167,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_hap_browse_drains_airplay_before_returning(self):
         browser = StalledBrowser()
 
-        async def fail(_hass, _hosts):
+        async def fail(_hass, _hosts, _vetoes):
             await browser.wait_started()
             raise OSError("synthetic browse failure")
 
@@ -218,7 +218,7 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_confirmation_drains_other_service(self):
         browser = StalledBrowser()
 
-        async def discover(hosts, kind=onboarding.HAP_TYPE, *, collect_all):
+        async def discover(hosts, kind=onboarding.HAP_TYPE, *, collect_all, strict, relay_vetoes):
             if kind == names.AIRPLAY_TYPE:
                 await browser.wait_started()
                 asyncio.current_task().cancel()
@@ -528,3 +528,133 @@ class NameDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(stored["target"]["recovery"])
                 self.assertNotIn("source", stored["target"])
                 self.assertEqual(stored["phase"], "verified")
+
+    async def test_relay_needs_fresh_same_host_pair_and_pinned_session(self):
+        identifier = self.target["accessory_id"].lower()
+        address = "192.0.2.1"
+        candidates = {identifier: {address}}
+        service = airplay_candidate("Test Room", address)
+        sensor = wire_info(onboarding.HAP_TYPE, "Sensor", identifier=identifier)
+        speaker = wire_info(names.AIRPLAY_TYPE, "Test Room")
+        browser = SimpleNamespace(async_cancel=AsyncMock())
+        client = SimpleNamespace(zeroconf=object(), async_close=AsyncMock())
+
+        def start(_zc, kind, *, handlers):
+            info = sensor if kind == onboarding.HAP_TYPE else speaker
+            handlers[0](None, kind, info.name, ServiceStateChange.Added)
+            return browser
+
+        with (
+            simulated_browse(start, None),
+            patch.object(names, "AsyncZeroconf", return_value=client),
+            patch.object(names.resolution, "resolve_service", AsyncMock(side_effect=[sensor, speaker])),
+            patch.object(onboarding, "_discover_candidates", AsyncMock(return_value=({identifier: {}}, candidates))),
+            patch.object(onboarding, "discover_airplay", AsyncMock(return_value=[service])),
+            patch.object(names, "discover_hosts", AsyncMock(return_value=[])),
+        ):
+            found = await onboarding.discover_devices(self.hass, [address], name_accessories={identifier})
+        client.async_close.assert_awaited_once()
+        match = {"name": "Test Room", "address": address, "port": 12345}
+        self.assertEqual(found, {identifier: {"relay_match": match}})
+        backend = onboarding.HomeKitBackend(None, None)
+        records = {self.key: self.record}
+        with patch.object(backend, "_session") as session:
+            transport = session.return_value.__aenter__.return_value.connection.transport
+            transport.get_extra_info = lambda _: (address, 12345)
+            verified = await onboarding.verify_relay_matches(records, found, backend)
+            self.assertEqual(verified, {self.key: (self.target, match)})
+            self.assertIs(session.call_args.args[1], False)
+            transport.get_extra_info = lambda _: ("192.0.2.2", 12345)
+            self.assertFalse(await onboarding.verify_relay_matches(records, found, backend))
+            session.return_value.__aexit__.side_effect = OSError()
+            transport.get_extra_info = lambda _: (address, 12345)
+            self.assertFalse(await onboarding.verify_relay_matches(records, found, backend))
+            found[identifier]["relay_match"]["port"] += 1
+            self.assertFalse(await onboarding.verify_relay_matches(records, found, backend))
+            self.assertEqual(session.call_count, 3)
+
+        with (
+            simulated_browse(start, None),
+            patch.object(names, "AsyncZeroconf", return_value=client),
+            patch.object(names.resolution, "resolve_service", AsyncMock(return_value=None)),
+            self.assertRaises(OSError),
+        ):
+            await names._fresh_services()
+        self.assertEqual(client.async_close.await_count, 2)
+
+    async def test_relay_vetoes_stale_conflicting_or_partial_replies(self):
+        hap, airplay = fresh_services()
+        other = wire_info(names.AIRPLAY_TYPE, "Test Room")
+        other.server = "another.local."
+        candidates = {"one": {"192.0.2.1"}}
+        services = [airplay_candidate("Test Room", "192.0.2.1")]
+        for fresh in (
+            (hap, []),
+            ([], airplay),
+            (hap * 2, airplay),
+            (hap + [wire_info(onboarding.HAP_TYPE, "Peer", "192.0.2.2", "other")], airplay),
+            (hap, airplay + [wire_info(names.AIRPLAY_TYPE, "Other", "192.0.2.2")]),
+            (hap, [other]),
+            (hap, airplay * 2),
+            (hap, [wire_info(names.AIRPLAY_TYPE, "Changed")]),
+            OSError(),
+        ):
+            relay = {}
+            with (
+                patch.object(names, "discover_hosts", AsyncMock(return_value=[])),
+                patch.object(names, "_fresh_services", AsyncMock(side_effect=[fresh])),
+            ):
+                self.assertFalse(await names.confirmed_names(candidates, services, relay=relay))
+                self.assertFalse(relay)
+        for direct in ((hap, []), ([], airplay)):
+            with (
+                patch.object(names, "discover_hosts", AsyncMock(side_effect=direct)),
+                patch.object(names, "_fresh_services", AsyncMock()) as scan,
+            ):
+                self.assertFalse(await names.confirmed_names(candidates, services, relay={}))
+                scan.assert_not_awaited()
+
+    async def test_direct_sender_vetoes_relay_even_when_it_advertises_another_address(self):
+        address = "192.0.2.1"
+
+        async def respond(hosts, kind=onboarding.HAP_TYPE, *, collect_all, strict, relay_vetoes):
+            if kind == names.AIRPLAY_TYPE:
+                self.assertTrue(strict)
+                relay_vetoes.add(address)
+                return [wire_info(kind, "Different Room", "192.0.2.2")]
+            return []
+
+        with (
+            patch.object(names, "discover_hosts", respond),
+            patch.object(names, "_fresh_services", AsyncMock()) as scan,
+        ):
+            relay = {}
+            result = await names.confirmed_names(
+                {"one": {address}}, [airplay_candidate("Test Room", address)], relay=relay
+            )
+            self.assertFalse(result)
+            self.assertFalse(relay)
+            scan.assert_not_awaited()
+
+    async def test_initial_direct_response_survives_silent_confirmation(self):
+        address = "192.0.2.1"
+        hap, _ = fresh_services()
+
+        async def preliminary(hosts, *, strict, relay_vetoes):
+            self.assertTrue(strict)
+            relay_vetoes.add(address)
+            return hap
+
+        with (
+            empty_browse(SimpleNamespace(async_cancel=AsyncMock())),
+            patch.object(onboarding, "discover_hosts", preliminary),
+            patch.object(
+                onboarding, "discover_airplay", AsyncMock(return_value=[airplay_candidate("Test Room", address)])
+            ),
+            patch.object(names, "discover_hosts", AsyncMock(return_value=[])),
+            patch.object(names, "_fresh_services", AsyncMock()) as scan,
+        ):
+            found = await onboarding.discover_devices(self.hass, [address], name_accessories={"one"})
+        self.assertNotIn("relay_match", found["one"])
+        self.assertNotIn("friendly_name", found["one"])
+        scan.assert_not_awaited()

@@ -65,7 +65,7 @@ class DirectedDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         ):
             found = await onboarding.discover_devices(self.hass, hosts)
         self.assertEqual(len(found), 4)
-        discover.assert_awaited_once_with(hosts)
+        discover.assert_awaited_once_with(hosts, strict=False, relay_vetoes=None)
         browser.async_cancel.assert_awaited_once()
 
     async def test_name_retry_keeps_older_addresses_as_evidence_without_using_them_as_endpoints(self):

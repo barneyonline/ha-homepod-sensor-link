@@ -100,13 +100,24 @@ def _service_infos(
 
 
 async def discover_hosts(
-    hosts: list[str], service_type: str = HAP_TYPE, *, collect_all: bool = False
+    hosts: list[str],
+    service_type: str = HAP_TYPE,
+    *,
+    collect_all: bool = False,
+    strict: bool = False,
+    relay_vetoes: set[str] | None = None,
 ) -> list[AsyncServiceInfo]:
-    """Query literal address hints; always close each ephemeral UDP socket."""
+    """Query literal address hints and close each ephemeral UDP socket.
+
+    Relay vetoes include responding hosts and failed queries. Strict mode requires
+    complete replies and raises OSError instead of treating incomplete discovery as silence.
+    """
+    collect_all = collect_all or strict
     loop = asyncio.get_running_loop()
 
     async def receive(host: str) -> list[AsyncServiceInfo]:
         records: list[DNSRecord] = []
+        sent = False
         try:
             with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.setblocking(False)
@@ -115,10 +126,12 @@ async def discover_hosts(
                     query = DNSOutgoing(0, multicast=False)
                     query.add_question(DNSQuestion(service_type, 12, 1))
                     await loop.sock_sendall(sock, query.packets()[0])
+                    sent = True
                     for index in range(MAX_REPLY_PACKETS):
-                        records.extend(
-                            _records_from_packet(await loop.sock_recv(sock, 9000), require_complete=collect_all)
-                        )
+                        packet = await loop.sock_recv(sock, 9000)
+                        if relay_vetoes is not None:
+                            relay_vetoes.add(host)
+                        records.extend(_records_from_packet(packet, require_complete=collect_all))
                         if len(records) > MAX_REPLY_RECORDS:
                             raise _UnverifiableReply
                         if not collect_all:
@@ -130,8 +143,12 @@ async def discover_hosts(
                             await asyncio.sleep(0)
                     raise _UnverifiableReply
         except TimeoutError:
+            if not sent and relay_vetoes is not None:
+                relay_vetoes.add(host)
             return _service_infos(records, service_type, require_complete=collect_all)
         except (OSError, ValueError):
+            if relay_vetoes is not None:
+                relay_vetoes.add(host)
             if collect_all and records:
                 raise _UnverifiableReply from None
             return []
@@ -152,6 +169,8 @@ async def discover_hosts(
         async with asyncio.timeout(deadline):
             replies = await resolve_all(hosts, request, limit=HOST_CONCURRENCY_LIMIT)
     except (TimeoutError, _UnverifiableReply):
+        if strict:
+            raise OSError("incomplete_discovery") from None
         # Partial results cannot rule out competing identities during name confirmation.
         return []
     return [info for result in replies for info in result]

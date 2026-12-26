@@ -1871,6 +1871,47 @@ class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
                 await runtime.stop()
             cancel_timer.assert_called_once()
 
+    async def test_relay_retry_requires_current_healthy_record_before_saving(self):
+        self.record["name"] = "HomePodSensor"
+        config = await self.prepare_entry()
+        started = []
+        match = {"address": "192.0.2.1", "port": 12345, "name": "Test Room"}
+        identifier = self.target["accessory_id"].lower()
+        with (
+            self.network_boundary(),
+            patch.object(runtime_module, "HomeKitBackend", return_value=self.backend),
+            patch.object(
+                integration, "async_at_started", side_effect=lambda hass, cb: started.append(cb) or (lambda: None)
+            ),
+            patch.object(integration, "async_track_time_interval") as timer,
+            patch.object(integration, "discover_devices", AsyncMock(return_value={identifier: {"relay_match": match}})),
+            patch.object(integration, "refresh_names", onboarding.refresh_names),
+            patch.object(integration, "verify_relay_matches") as verify,
+            patch.object(integration, "monotonic", side_effect=[0, 601, 1802]),
+        ):
+            await integration.async_setup_entry(self.hass, config)
+            runtime = config.runtime_data
+            try:
+                with patch.object(runtime.coordinator, "async_refresh", AsyncMock()):
+                    await started[0](self.hass)
+                await runtime.name_refresh_task
+                _, tick, _ = timer.call_args.args
+                target = runtime.records[self.key]["target"]
+                for status, checked, expected in (
+                    ("unreachable", target, "HomePodSensor"),
+                    ("healthy", dict(target), "HomePodSensor"),
+                    ("healthy", target, "Test Room"),
+                ):
+                    runtime.engine.states[self.key].status = status
+                    verify.return_value = {self.key: (checked, match)}
+                    tick(datetime.now())
+                    await runtime.name_refresh_task
+                    self.assertEqual(self.key in verify.await_args.args[0], status == "healthy")
+                    self.assertEqual(self.vault.record(self.key)["name"], expected)
+                self.backend.restore_missing.assert_not_awaited()
+            finally:
+                await runtime.stop()
+
     async def test_startup_restores_only_inventory_already_accepted_by_its_entry(self):
         await self.assert_startup_recovers_inventory(listed=False)
 
