@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
+- Removed the bundled macOS keychain extractor. The wizard can still restore settings and convert existing dumps.
 - Temperature and humidity now require HomeKit event support. A lost subscription makes measurements unavailable until reconnection. There is no polling fallback.
 
 ### ✨ New features

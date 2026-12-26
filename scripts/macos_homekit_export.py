@@ -69,32 +69,6 @@ def private_write(directory, name, content):
             os.unlink(temporary)
 
 
-def tool_source(directory):
-    source = Path(private_read(directory / "tool-source.txt", 4096).decode().strip())
-    binary = source / "homekit-export"
-    if (
-        not source.is_absolute()
-        or source.resolve() != source
-        or source.name != "HomeKitExport"
-        or source.parent.parent != directory
-        or not source.parent.name.startswith("build.")
-        or source not in binary.resolve().parents
-        or not binary.is_file()
-        or binary.is_symlink()
-        or not os.access(binary, os.X_OK)
-    ):
-        raise WizardError("Prepared tool path is invalid; restore protections and use the manual guide.")
-    try:
-        entitlements = plistlib.loads(private_read(source / "HomeKitExport.entitlements"))
-    except (ValueError, plistlib.InvalidFileException):
-        raise WizardError(
-            "Prepared helper entitlements are invalid; restore protections before troubleshooting."
-        ) from None
-    if entitlements != {"keychain-access-groups": ["com.apple.hap.pairing"]}:
-        raise WizardError("Helper entitlements differ from the restricted HomeKit access group.")
-    return source
-
-
 def system_command(*command):
     return subprocess.run(command, capture_output=True, env={**os.environ, "LC_ALL": "C"}, check=False, timeout=10)
 
@@ -401,7 +375,6 @@ def main():
         choices=(
             "status",
             "initial",
-            "source",
             "snapshot",
             "enable",
             "check-extract",
@@ -424,8 +397,6 @@ def main():
             check_initial()
         elif args.action == "snapshot":
             snapshot(directory)
-        elif args.action == "source":
-            print(tool_source(directory))
         else:
             state = load_state(directory)
             if args.action == "enable":
