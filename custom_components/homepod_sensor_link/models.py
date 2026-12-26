@@ -15,6 +15,11 @@ ReadStage = Literal["connection", "discovery", "sensor_inventory", "sensor_read"
 ReadRoute = Literal["saved", "discovery", "saved_fallback"]
 
 
+class RelayEndpoint(TypedDict):
+    address: str
+    port: int
+
+
 class ReadFailure(TypedDict):
     time: float
     stage: ReadStage

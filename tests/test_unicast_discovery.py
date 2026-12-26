@@ -195,6 +195,27 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(await discovery.discover_hosts(["192.0.2.1"]), [])
                 sock.__exit__.assert_called_once()
 
+    async def test_only_silent_sent_queries_allow_relay_fallback(self):
+        host = "192.0.2.1"
+        for send, receive, expected in (
+            (PermissionError(), None, {host}),
+            (TimeoutError(), None, {host}),
+            (None, ConnectionRefusedError(), {host}),
+            (None, TimeoutError(), set()),
+        ):
+            loop = SimpleNamespace(
+                sock_connect=AsyncMock(),
+                sock_sendall=AsyncMock(side_effect=send),
+                sock_recv=AsyncMock(side_effect=receive),
+            )
+            with (
+                patch.object(discovery.asyncio, "get_running_loop", return_value=loop),
+                patch.object(discovery.socket, "socket"),
+            ):
+                vetoes = set()
+                self.assertEqual(await discovery.discover_hosts([host], strict=True, relay_vetoes=vetoes), [])
+                self.assertEqual(vetoes, expected)
+
     async def test_confirmation_collects_separate_datagrams_until_the_reply_window_ends(self):
         sock = Mock()
         sock.__enter__ = Mock(return_value=sock)
@@ -210,7 +231,9 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             patch.object(discovery.asyncio, "get_running_loop", return_value=loop),
             patch.object(discovery.socket, "socket", return_value=sock),
         ):
-            infos = await discovery.discover_hosts(["192.0.2.1"], collect_all=True)
+            relay_vetoes = set()
+            infos = await discovery.discover_hosts(["192.0.2.9"], collect_all=True, relay_vetoes=relay_vetoes)
+        self.assertEqual(relay_vetoes, {"192.0.2.9"})
         self.assertEqual({info.name for info in infos}, {"Device._hap._tcp.local.", "Peer._hap._tcp.local."})
         self.assertTrue(all(info.parsed_addresses() == ["192.0.2.1"] for info in infos))
         sock.__exit__.assert_called_once()
@@ -255,7 +278,10 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(discovery.socket, "socket", return_value=sock),
             ):
                 self.assertEqual(await discovery.discover_hosts(["192.0.2.1"], collect_all=True), [])
-        self.assertEqual(sock.__exit__.call_count, 5)
+                loop.sock_recv.side_effect = [packet(), partial, TimeoutError()]
+                with self.assertRaises(OSError):
+                    await discovery.discover_hosts(["192.0.2.1"], strict=True)
+        self.assertEqual(sock.__exit__.call_count, 10)
 
     def test_unrelated_pointer_does_not_affect_the_requested_service_type(self):
         self.assertEqual(service_infos(pointer("Peer._airplay._tcp.local.")), [])

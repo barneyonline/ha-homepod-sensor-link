@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### ✨ New features
 
-- None
+- HomePods with generic names can now pick up their AirPlay names across VLANs when a Bonjour relay publishes both services. The integration verifies the saved HomePod connection before accepting a relayed name.
 
 ### 🐛 Bug fixes
 

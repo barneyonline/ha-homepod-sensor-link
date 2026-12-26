@@ -26,7 +26,8 @@ from homeassistant.util.hass_dict import HassKey
 from .migration import migrate_entry
 from .repairs import create_issue
 from .models import Data
-from .onboarding import discover_devices, refresh_names
+from .onboarding import discover_devices, refresh_names, verify_relay_matches
+from .backend import HomeKitBackend
 from .credentials import DOMAIN, inventory_pins, public_targets, validate_target
 from .engine import SafetyFailure
 from .importer import discovery_hosts
@@ -316,18 +317,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
             if GENERIC_SENSOR_NAME.fullmatch(str(record.get("name", "")))
         }
 
+    def relay_eligible(key: str, record: Data) -> bool:
+        state = runtime.engine.states.get(key)
+        return bool(
+            record.get("phase") == "active"
+            and not record.get("cancelled")
+            and state
+            and not state.blocked
+            and state.status == "healthy"
+        )
+
     async def update_names(*, accessories: set[str] | None = None, hosts: list[str] | None = None) -> None:
         try:
+            verified = {}
             if accessories is None:
                 discovered = await discover_devices(hass)
             else:
                 discovered = await discover_devices(hass, hosts=hosts, name_accessories=accessories)
+                eligible = {key: r for key, r in records_with_generic_names().items() if relay_eligible(key, r)}
+                verified = await verify_relay_matches(eligible, discovered, runtime.backend)
             # Only applying metadata needs the lock. Select current records
             # afterwards so discovery cannot resurrect removed devices.
             async with runtime.engine.lock:
                 if runtime.stopped:
                     return
                 records = runtime.records if accessories is None else records_with_generic_names()
+                for key, (target, match) in verified.items():
+                    record = records.get(key)
+                    if (
+                        record
+                        and record["target"] is target
+                        and relay_eligible(key, record)
+                        and HomeKitBackend.same_endpoint(target, match)
+                    ):
+                        discovered[target["accessory_id"].lower()]["friendly_name"] = match["name"]
                 await refresh_names(hass, records, vault, entry_id=entry.entry_id, discovered=discovered)
         except Exception:
             # Optional metadata must not interrupt sensor monitoring.
