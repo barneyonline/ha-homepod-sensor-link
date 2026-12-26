@@ -11,7 +11,7 @@
 
 - Read `SECURITY.md` before changing credential handling, discovery, pairing, recovery, storage or diagnostics. Preserve its identity, permission, persistence and privacy guarantees.
 - Add meaningful behavioural tests for runtime changes and retain the coverage requirements in `CONTRIBUTING.md` without exclusions or suppressions.
-- Run `sh scripts/validate.sh` before submitting changes. Use the focused checks documented in `CONTRIBUTING.md` while developing, including the synthetic macOS checks when changing the export helper.
+- Run `sh scripts/validate.sh` before submitting changes. Use the focused checks documented in `CONTRIBUTING.md` while developing.
 - Report the checks actually run and any failures or unavailable prerequisites. Keep local validation, hosted CI, publication, installation and real-device verification distinct.
 
 ## Private data and live systems
