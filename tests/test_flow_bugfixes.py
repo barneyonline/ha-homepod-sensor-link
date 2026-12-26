@@ -233,14 +233,37 @@ class CredentialChecks(unittest.IsolatedAsyncioTestCase):
             backend.inspect_recovery.assert_not_awaited()
         self.assertEqual(self.vault.record(self.key), before)
 
+    async def test_cleared_verification_error_preserves_endpoint_but_cannot_override_policy(self):
+        await self.vault.put(self.key, self.record)
+        verified = self.vault.record(self.key)
+        verified["error"] = "verification_failed"
+        verified["target"]["pairing"]["AccessoryIP"] = "192.0.2.2"
+        self.assertIs(self.vault.reconcile_revision(self.key, verified), self.vault.record_revision(self.key))
+        self.assertIsNone(verified["error"])
+        self.assertEqual(verified["target"]["pairing"]["AccessoryIP"], "192.0.2.2")
+
+        verified["error"] = "verification_failed"
+        verified["target"]["recovery"] = False
+        self.assertIsNone(self.vault.reconcile_revision(self.key, verified))
+        self.assertEqual(verified["error"], "verification_failed")
+        self.assertTrue(self.vault.record(self.key)["target"]["recovery"])
+
     async def test_resume_uses_credentials_paused_by_aborted_reauth_before_next_poll(self):
         self.target.pop("source")
         config, runtime = await self.make_runtime(phase="needs_credentials")
         self.addAsyncCleanup(runtime.stop)
-        async with self.flow_environment():
+        async with self.flow_environment() as backend:
+            # The eager preparation task can otherwise commit before the test
+            # gets control back to simulate dismissing the progress screen.
+            async def probe(_target):
+                await asyncio.sleep(0)
+                return backend.inspect_recovery.return_value
+
+            backend.inspect_recovery.side_effect = probe
             flow = self.flow(config)
             await flow.async_step_reauth_confirm({})
-            await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+            result = await flow.async_step_credential_export({"credential_export": json.dumps(self.export)})
+            self.assertEqual(result["type"], "progress")
             await flow._task
             flow.async_remove()
             await self.hass.async_block_till_done(wait_background_tasks=True)

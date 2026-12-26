@@ -1945,15 +1945,19 @@ class IrestoreFlowTests(unittest.IsolatedAsyncioTestCase):
         valid = text_dump(self.source, self.accessory)
         mismatch = deepcopy(valid)
         mismatch["General"][1]["v_Data"] = b64(b"0" * 64)
+        # Fully finish both eager and deferred flows. This isolated fixture
+        # has no HA integration loader to service the requested reload.
         async with self.flow_environment() as backend:
+            reload = self.enterContext(patch.object(self.hass.config_entries, "async_schedule_reload"))
             for data, expected in ((mismatch, []), (valid, [self.key])):
                 flow = self.flow("reconfigure", entry)
                 await flow.async_step_devices({"devices": [identifier]})
                 await flow.async_step_policy({"recovery_devices": [identifier]})
                 result = await flow.async_step_credential_export({"credential_export": json.dumps(data)})
-                if result["type"] == FlowResultType.SHOW_PROGRESS:
-                    await result["progress_task"]
+                finished = await self.finish_flow(flow, result)
+                self.assertEqual(finished["type"], FlowResultType.ABORT)
                 self.assertEqual(flow._task.result(), expected)
+            reload.assert_called_once()
             backend.inspect_recovery.assert_awaited_once()
         self.assertEqual(self.vault.records()[self.key]["phase"], "prepared")
         self.assertEqual(self.vault.records()[self.key]["target"]["ha_id"], record["target"]["ha_id"])

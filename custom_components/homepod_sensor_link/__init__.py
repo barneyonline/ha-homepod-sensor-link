@@ -362,6 +362,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         if runtime.stopped:
             return
         runtime.watchdog.start()
+        runtime.start_events()
         await runtime.startup_refresh()
         if runtime.stopped:
             return

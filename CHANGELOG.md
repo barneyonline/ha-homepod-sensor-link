@@ -6,10 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
-- None
+- Temperature and humidity now require HomeKit event support. A lost subscription makes measurements unavailable until reconnection. There is no polling fallback.
 
 ### ✨ New features
 
+- HomePod Sensor Link subscribes to local temperature and humidity changes. Quiet sensors stay available while the subscription is healthy. **Sensor access** shows `event_connected` and `last_event`. Five-minute pairing checks continue independently.
 - HomePod device information now shows reported firmware and hardware revisions when available. The existing Sensor access entity reports `temperature_active` and `humidity_active` as attributes. Missing or expired activity readings appear as unknown and do not affect access status or pairing recovery.
 - The local irestore reducer now accepts `--validate` to check controller key pairs and accessory records before writing a reduced export for new devices. This optional check requires Python’s `cryptography` package. Home Assistant still verifies device access and administrator permissions.
 
@@ -25,7 +26,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🔄 Other changes
 
-- None
+- Added offline coverage for HomeKit event delivery and isolated authentication checks.
 
 ## v1.5.2 - 2026-12-18
 

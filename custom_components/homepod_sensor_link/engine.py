@@ -11,6 +11,7 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePath
+from enum import Enum, auto
 
 INTERVAL = 300
 GRACE = 600
@@ -32,8 +33,19 @@ def attempt_limit_reached(now: float, attempts: list[float]) -> bool:
     return len(attempts) >= MAX_ATTEMPTS or bool(attempts and now - attempts[-1] < COOLDOWN)
 
 
+class StreamCheck(Enum):
+    SNAPSHOT_REQUIRED = auto()
+    DISCONNECTED = auto()
+    UNPUBLISHED = auto()
+    VERIFIED = auto()
+
+
 class AuthenticationFailure(Exception):
     """A fresh session explicitly rejected the controller identity."""
+
+
+class IncompleteSample(OSError):
+    """Authentication and inventory succeeded but a measurement was invalid."""
 
 
 class SafetyFailure(Exception):
@@ -48,6 +60,7 @@ _READ_ERRORS = frozenset(
     {
         "Exception",
         "OSError",
+        "IncompleteSample",
         "TimeoutError",
         "ValueError",
         "KeyError",
@@ -276,6 +289,7 @@ class RecoveryEngine:
         automatic_recovery: bool = True,
         is_active: Callable[[], bool] | None = None,
         check_completed: Callable[[str], None] | None = None,
+        check_stream: Callable[[Target], Awaitable[StreamCheck]] | None = None,
         can_repair: Callable[[str], bool] | None = None,
     ) -> None:
         self.targets = targets
@@ -288,6 +302,7 @@ class RecoveryEngine:
         self.automatic_recovery = automatic_recovery
         self.is_active = is_active or (lambda: True)
         self.check_completed = check_completed or (lambda _key: None)
+        self.check_stream = check_stream
         self.can_repair = can_repair or (lambda _key: True)
         if states is not None and not isinstance(states, dict):
             raise SafetyFailure("invalid_persisted_state")
@@ -346,9 +361,22 @@ class RecoveryEngine:
                 pass
             else:
                 reuse_report = True
+        recovery_enabled = self.automatic_recovery and target.get("recovery", True)
+        stream_check = StreamCheck.SNAPSHOT_REQUIRED
         try:
             if not reuse_report:
-                await self.backend.read_ha(target)
+                if self.check_stream and not target.get("expected_pairings"):
+                    stream_check = await self.check_stream(target)
+                # A prior publication failure needs an independent snapshot
+                # once both entities can report again. Never clear this
+                # checkpoint from cached subscription data.
+                if state.publication_pending and recovery_enabled and stream_check is StreamCheck.VERIFIED:
+                    # The independent pair-verify succeeded. A rejection
+                    # during the snapshot starts a new failure sequence.
+                    state.auth_since, state.auth_failures = None, 0
+                    stream_check = StreamCheck.SNAPSHOT_REQUIRED
+                if stream_check is StreamCheck.SNAPSHOT_REQUIRED:
+                    await self.backend.read_ha(target)
         except AuthenticationFailure:
             state.last_error_type, state.last_error_location = "AuthenticationFailure", None
             if read_only:
@@ -375,14 +403,31 @@ class RecoveryEngine:
             else:
                 code = trace.tb_frame.f_code
                 state.last_error_location = f"{PurePath(code.co_filename).name}:{trace.tb_lineno}:{code.co_name}"
-            state.status, state.reason = "unreachable", "discovery_or_read_failed"
+            if isinstance(error, IncompleteSample):
+                state.status, state.reason = "publication_unavailable", "sensor_reports_not_fresh"
+            else:
+                state.status, state.reason = "unreachable", "discovery_or_read_failed"
             state.auth_since, state.auth_failures = None, 0
-            if state.last_verified is None or now - state.last_verified >= GRACE:
-                await self.notify(target, state, False)
+            await self._notify_after_grace(target, state, now)
             return
         else:
             state.auth_since, state.auth_failures = None, 0
-            recovery_enabled = self.automatic_recovery and target.get("recovery", True)
+            if stream_check is not StreamCheck.SNAPSHOT_REQUIRED:
+                # Only a fresh independent login can reset authentication failures.
+                # A lost notification channel never reserves a publication or repair.
+                if stream_check is StreamCheck.VERIFIED:
+                    if state.publication_pending:
+                        state.status, state.reason = "publication_pending", "automatic_recovery_disabled"
+                        return
+                    state.publication_verified(self.clock())
+                    await self._healthy(target, state)
+                    return
+                if stream_check is StreamCheck.DISCONNECTED:
+                    state.status, state.reason = "unreachable", "event_stream_unavailable"
+                else:
+                    state.status, state.reason = "publication_unavailable", "sensor_reports_not_fresh"
+                await self._notify_after_grace(target, state, now)
+                return
             # A normal poll already publishes both measurements. Check those reports
             # before spending a retry. Accepted pairing repairs keep their own checkpoint.
             pending_repair = state.publication_pending and state.pending_pairing_added and recovery_enabled
@@ -449,6 +494,10 @@ class RecoveryEngine:
             await self.notify(target, state, False)
             return
         await self._finish_publication(target, state)
+
+    async def _notify_after_grace(self, target: Target, state: DeviceState, now: float) -> None:
+        if state.last_verified is None or now - state.last_verified >= GRACE:
+            await self.notify(target, state, False)
 
     async def _finish_publication(self, target: Target, state: DeviceState) -> None:
         """Retry pending owned sensor publication without re-adding an accepted pairing."""

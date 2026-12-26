@@ -37,15 +37,18 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
+from .events import EventStream, StreamSignal
 from .accessory import AccessoryInfo, ClimateSample
-from .backend import HomeKitBackend, trace_read, read_stage, read_route, session_rejected
+from .backend import HomeKitBackend, check_current, trace_read, read_stage, read_route, session_rejected
 from .audit import RecoveryAudit
 from .credentials import DOMAIN, validate_target
 from .engine import (
     INTERVAL,
     RecoveryEngine,
+    StreamCheck,
     SafetyFailure,
     AuthenticationFailure,
+    IncompleteSample,
     DeviceState,
     recent_attempts,
     read_error_type,
@@ -219,6 +222,11 @@ class Runtime:
         )
         self.notifications: dict[str, tuple[Any, ...]] = {}
         self.readings: dict[str, tuple[datetime, Readings]] = {}
+        self.streams: dict[str, EventStream] = {}
+        self._snapshot_reads: set[str] = set()
+        self._closing_streams: dict[str, asyncio.Task[None]] = {}
+        self._stream_slots = asyncio.Semaphore(4)
+        self._events_enabled = False
         self._expiry: dict[str, asyncio.TimerHandle] = {}
         self.entities: dict[str, dict[str, str]] = {}
         self.measurement_listeners: dict[str, set[Callable[[], None]]] = {}
@@ -285,9 +293,10 @@ class Runtime:
             lambda: dt_util.utcnow().timestamp(),
             self.saved,
             verify_publication=self.verify_publication,
+            check_stream=self._check_stream,
             automatic_recovery=True,
             is_active=lambda: not self.stopped and not self.setup_pending and not conflicting_recovery(self.hass),
-            check_completed=self.watchdog.completed,
+            check_completed=self._check_completed,
             # Verified sensors can publish while setup is unfinished. Only
             # commissioned controllers qualify for automatic pairing writes.
             can_repair=lambda key: _commissioned(self.records[key]),
@@ -325,7 +334,127 @@ class Runtime:
         # Disabling every diagnostic/measurement entity must not silently
         # disable the configured five-minute recovery watchdog.
         if self._runtime_listener is None:
-            self._runtime_listener = self.coordinator.async_add_listener(lambda: None)
+            self._runtime_listener = self.coordinator.async_add_listener(self.sync_events)
+
+    def start_events(self) -> None:
+        self._events_enabled = True
+        # After setup hands off to HA, preflight can still own the engine
+        # lock. Only use samples published by this startup, never saved health.
+        if self.preflight_task and not self.preflight_task.done():
+            for key in self._startup_samples:
+                self._start_preflight_stream(key)
+
+    def _start_preflight_stream(self, key: str) -> None:
+        target = self.records[key]["target"]
+        if self._events_enabled and not self.engine.states[key].publication_pending and self._can_activate(target):
+            self._start_if_ready(key, preflight=True)
+
+    def _check_completed(self, key: str) -> None:
+        self.watchdog.completed(key)
+        if self._events_enabled and self._use_startup_samples:
+            self._start_if_ready(key)
+
+    def _end_stream(self, key: str) -> None:
+        if stream := self.streams.pop(key, None):
+            task = cast(asyncio.Task[None], stream.task)
+            task.cancel()
+            self._closing_streams[key] = task
+            task.add_done_callback(lambda _: self._closed_stream(key))
+            self._cancel_expiry(key)
+            self.readings.pop(key, None)
+            if self._events_enabled and key in self.records:
+                self._notify_reading_removed(key)
+
+    def _closed_stream(self, key: str) -> None:
+        self._closing_streams.pop(key)
+        self.sync_events()
+
+    def _eligible(self, key: str) -> bool:
+        record = self.records[key]
+        return record["phase"] == "active" and not record.get("cancelled") and not self.is_blocked(key)
+
+    def sync_events(self) -> None:
+        if not self._events_enabled:
+            return
+        running = self.engine.is_active() and self.hass.state == CoreState.running
+        for key in tuple(self.streams):
+            if not running or not self.streams[key].current():
+                self._end_stream(key)
+        if running:
+            for key in self.records:
+                self._start_if_ready(key)
+
+    def _start_if_ready(self, key: str, *, preflight: bool = False) -> None:
+        state = self.engine.states[key]
+        target = self.records[key]["target"]
+        if (
+            key not in self.streams
+            and key not in self._closing_streams
+            and key not in self._snapshot_reads
+            and self._eligible(key)
+            and not target.get("expected_pairings")
+            and self.engine.is_active()
+            and self.hass.state == CoreState.running
+            and (
+                preflight
+                or state.status in ("healthy", "publication_pending", "publication_unavailable")
+                or state.reason == "event_stream_unavailable"
+            )
+        ):
+            self._start_stream(key, target)
+
+    def _start_stream(self, key: str, target: Target) -> None:
+        data = deepcopy(check_current(target))
+
+        def current() -> bool:
+            record = self.records.get(key)
+            return bool(
+                self.streams.get(key) is stream
+                and record
+                and self._eligible(key)
+                and record["target"].get("pairing") == data
+                and self.engine.is_active()
+            )
+
+        def report(kind: StreamSignal) -> None:
+            if self.streams.get(key) is not stream:
+                return
+            if kind is StreamSignal.CONNECTION:
+                if stream.connected:
+                    self._report_revisions(key, stream.info)
+                self._report_measurements(key)
+            elif kind is not StreamSignal.STATUS:
+                async_dispatcher_send(self.hass, self.measurement_signal(key, kind.value))
+                return
+            async_dispatcher_send(self.hass, self.status_signal(key))
+
+        stream = self.streams[key] = EventStream(self.controller, data, self._stream_slots, current, report)
+        stream.task = self.hass.async_create_background_task(
+            stream.run(), "HomePod climate subscription", eager_start=False
+        )
+
+    def _reported_since(self, entity_id: str, received: datetime) -> bool:
+        state = self.hass.states.get(entity_id)
+        return state is not None and state.state not in ("unknown", "unavailable") and state.last_reported >= received
+
+    async def _check_stream(self, target: Target) -> StreamCheck:
+        key = target["entry_id"]
+        stream = self.streams.get(key)
+        if stream is None:
+            return StreamCheck.SNAPSHOT_REQUIRED
+        # A separate pair-verify keeps repair evidence independent of the
+        # persistent connection. No temperature or humidity GET on this path.
+        async with self.backend.session(target):
+            pass
+        if not stream.current() or not stream.connected:
+            return StreamCheck.DISCONNECTED
+        ids = self.entities.get(key, {})
+        published = all(
+            kind in stream.readings and kind in ids and self._reported_since(ids[kind], stream.readings[kind].received)
+            for kind in ("temperature", "humidity")
+        )
+
+        return StreamCheck.VERIFIED if published else StreamCheck.UNPUBLISHED
 
     def monitored_devices(self) -> set[str]:
         return {
@@ -356,6 +485,7 @@ class Runtime:
             state = self.engine.states.setdefault(key, DeviceState())
             state.attempts = recent_attempts(now, state.attempts, record.get("onboarding_attempts", []))
         self.watchdog.check()
+        self.sync_events()
 
     async def accept_inventory(
         self,
@@ -434,6 +564,9 @@ class Runtime:
     def status_signal(self, key: str) -> str:
         return f"{DOMAIN}_status_{self.entry.entry_id}_{key}"
 
+    def measurement_signal(self, key: str, kind: str) -> str:
+        return f"{self.status_signal(key)}_{kind}"
+
     async def _check_new_devices(self, keys: set[str]) -> None:
         if self.hass.state != CoreState.running:
             return
@@ -458,12 +591,22 @@ class Runtime:
         info = self._sample_info(self.readings[key])
         if self._sample_info(previous).activity != info.activity:
             async_dispatcher_send(self.hass, self.status_signal(key))
+        self._report_revisions(key, info)
+
+    def _report_revisions(self, key: str, info: AccessoryInfo) -> None:
         try:
             self._update_revisions(key, info)
         except Exception:
             _LOGGER.debug("Unable to update optional accessory revisions")
 
+    def measurement_stream(self, key: str) -> EventStream | None:
+        """The startup snapshot only applies until the first subscription outcome."""
+        stream = self.streams.get(key)
+        return stream if stream and stream.has_subscription_result else None
+
     def accessory_info(self, key: str) -> AccessoryInfo:
+        if stream := self.measurement_stream(key):
+            return stream.info if stream.connected else AccessoryInfo()
         return self._sample_info(self.fresh_reading(key))
 
     @staticmethod
@@ -492,7 +635,8 @@ class Runtime:
         # This must run even when a poll is stalled holding the engine lock.
         self._expiry.pop(key)
         self.readings.pop(key)
-        self._notify_reading_removed(key)
+        if self.measurement_stream(key) is None:
+            self._notify_reading_removed(key)
 
     def _notify_reading_removed(self, key: str) -> None:
         self._report_measurements(key)
@@ -534,6 +678,17 @@ class Runtime:
         return round((self.hass.loop.time() - start) * 1000)
 
     async def read_target(self, target: Target) -> Readings:
+        key = target["entry_id"]
+        # Stream cancellation can finish during the network await. Until
+        # publish returns, entities must report only this independent sample.
+        self._snapshot_reads.add(key)
+        try:
+            self._end_stream(key)
+            return await self._read_snapshot(target)
+        finally:
+            self._snapshot_reads.remove(key)
+
+    async def _read_snapshot(self, target: Target) -> Readings:
         key = target["entry_id"]
         previous = self._startup_samples.pop(key, None) if self._use_startup_samples else None
         if previous is not None:
@@ -616,6 +771,11 @@ class Runtime:
             async with self._guard_identity(target["entry_id"]) as checkpoint:
                 try:
                     await self.read_target(target)
+                except IncompleteSample:
+                    # A paired device may still publish its working sensor.
+                    # No startup sample is available to verify or reuse.
+                    state.status, state.auth_failures, state.auth_since = "publication_unavailable", 0, None
+                    return state.status
                 except AuthenticationFailure:
                     state.status = "authentication_failed"
                     return state.status
@@ -636,6 +796,8 @@ class Runtime:
                 self.readings[target["entry_id"]][0],
                 self.hass.loop.time(),
             )
+            if peers_pending():
+                self._start_preflight_stream(target["entry_id"])
             if handoff is not None and not forwarding_started:
                 forwarding_started = True
                 await handoff.forward_platforms()
@@ -874,6 +1036,7 @@ class Runtime:
             if save is None:
                 self._state_dirty = True
                 self._block_save_pending = True
+                self._end_stream(key)
                 save = asyncio.create_task(self._save_blocks())
                 self._report_measurements(key)
             # An early rejection can gain completion diagnostics after cleanup.
@@ -912,6 +1075,7 @@ class Runtime:
         async with asyncio.TaskGroup() as group:
             for key in keys:
                 group.create_task(retry(key))
+        self.sync_events()
 
     async def _check_devices(self, new_keys: set[str] | None = None) -> None:
         """Check active devices alongside provisioning under the engine lock."""
@@ -1063,11 +1227,8 @@ class Runtime:
         ids = self.entities.get(key, {})
         if set(ids) != {"temperature", "humidity"}:
             raise OSError("sensor_entities_not_ready")
-        states = [self.hass.states.get(entity_id) for entity_id in ids.values()]
         sample = self.fresh_reading(key)
-        if not sample or not all(
-            s and s.state not in ("unknown", "unavailable") and s.last_reported >= sample[0] for s in states
-        ):
+        if not sample or not all(self._reported_since(entity_id, sample[0]) for entity_id in ids.values()):
             raise OSError("sensor_reports_not_fresh")
 
     async def refresh_publication(self, target: Target) -> None:
@@ -1260,6 +1421,10 @@ class Runtime:
             if self.closed:
                 return
             self.stopped = True
+            self._events_enabled = False
+            for key in tuple(self.streams):
+                self._end_stream(key)
+            await asyncio.gather(*self._closing_streams.values(), return_exceptions=True)
             if self.retry_task is not None:
                 self.retry_task.cancel()
                 await asyncio.gather(self.retry_task, return_exceptions=True)
