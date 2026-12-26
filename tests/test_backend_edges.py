@@ -39,8 +39,7 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.backend.session = session
 
-    @staticmethod
-    def layout(extra=()):
+    def layout(self, extra=()):
         return [
             {
                 "aid": 1,

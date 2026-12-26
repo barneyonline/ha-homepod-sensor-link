@@ -31,7 +31,6 @@ from custom_components.homepod_sensor_link.provisioning import make_owned
 from custom_components.homepod_sensor_link.sensor import Measurement
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, SafetyFailure
 from custom_components.homepod_sensor_link.vault import Vault
-import test_backend_edges as backend_fixtures
 import test_onboarding_v2 as fixtures
 import test_runtime_failures as lifecycle
 from test_boundary_failures import native_config
@@ -293,6 +292,9 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_persisted_block(blocked)
 
     async def test_preflight_cancelled_during_admin_preservation_keeps_rejection_and_checkpoint(self):
+        # The accessory tests reuse this class's startup fixtures.
+        from test_accessory import climate_services
+
         runtime = await self.prepare_published_runtime()
         runtime.backend = runtime_module.HomeKitBackend(Mock(), Mock())
         target = runtime.engine.targets[0]
@@ -303,9 +305,9 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         sensor_session = Mock(_ensure_connected=AsyncMock(), shutdown=AsyncMock())
         sensor_session.list_accessories_and_characteristics = AsyncMock(
-            return_value=backend_fixtures.BackendEdgeTests.layout()
+            return_value=[{"aid": 1, "services": climate_services()}]
         )
-        sensor_session.get_characteristics = AsyncMock(return_value={(1, 2): {"value": 45}, (1, 3): {"value": 21}})
+        sensor_session.get_characteristics = AsyncMock(return_value={(1, 5): {"value": 45}, (1, 3): {"value": 21}})
         admin = Mock(_ensure_connected=partial(stall_until_cancelled, connecting), shutdown=AsyncMock())
         admin.connection.last_connector_error = AuthenticationError("test")
         with patch("custom_components.homepod_sensor_link.backend.IpPairing", side_effect=[sensor_session, admin]):
