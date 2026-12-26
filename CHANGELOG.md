@@ -6,27 +6,49 @@ All notable changes to this project will be documented in this file.
 
 ### 🚧 Breaking changes
 
-- Temperature and humidity now require HomeKit event support. A lost subscription makes measurements unavailable until reconnection. There is no polling fallback.
+- None
 
 ### ✨ New features
 
-- HomePod Sensor Link subscribes to local temperature and humidity changes. Quiet sensors stay available while the subscription is healthy. **Sensor access** shows `event_connected` and `last_event`. Five-minute pairing checks continue independently.
-- HomePod device information now shows reported firmware and hardware revisions when available. The existing Sensor access entity reports `temperature_active` and `humidity_active` as attributes. Missing or expired activity readings appear as unknown and do not affect access status or pairing recovery.
-- The local irestore reducer now accepts `--validate` to check controller key pairs and accessory records before writing a reduced export for new devices. This optional check requires Python’s `cryptography` package. Home Assistant still verifies device access and administrator permissions.
+- None
 
 ### 🐛 Bug fixes
 
-- Startup and retry checks now save confirmed identity failures and mark readings unavailable even if a connection stalls or is cancelled during cleanup. Completed retry diagnostics are saved when the final retry window is missed.
+- None
 
 ### 🔧 Improvements
 
-- Missed sensor reads now update only the affected HomePods during retries and batch routine diagnostic writes. Safety blocks are saved immediately, even while another HomePod is still responding.
-- Failed reads now record the error location without opening source files on Home Assistant’s event loop.
-- Friendly-name discovery retries start at five minutes and gradually slow to once an hour when the unresolved devices and address hints stay the same. Changes to either reset the delay.
+- None
 
 ### 🔄 Other changes
 
-- Added offline coverage for HomeKit event delivery and isolated authentication checks.
+- None
+
+## v1.6.0 - 2026-12-26
+
+### 🚧 Breaking changes
+
+- Temperature and humidity now require HomeKit event support. A lost subscription makes measurements unavailable until reconnection. There is no polling fallback (#68).
+
+### ✨ New features
+
+- HomePod Sensor Link subscribes to local temperature and humidity changes. Quiet sensors stay available while the subscription is healthy. **Sensor access** shows `event_connected` and `last_event`. Five-minute pairing checks continue independently (#68).
+- HomePod device information now shows reported firmware and hardware revisions when available. The existing Sensor access entity reports `temperature_active` and `humidity_active` as attributes. Missing or expired activity readings appear as unknown and do not affect access status or pairing recovery (#66).
+- The local irestore reducer now accepts `--validate` to check controller key pairs and accessory records before writing a reduced export for new devices. This optional check requires Python’s `cryptography` package. Home Assistant still verifies device access and administrator permissions (#63).
+
+### 🐛 Bug fixes
+
+- Startup and retry checks now save confirmed identity failures and mark readings unavailable even if a connection stalls or is cancelled during cleanup. Completed retry diagnostics are saved when the final retry window is missed (#67).
+
+### 🔧 Improvements
+
+- Missed sensor reads now update only the affected HomePods during retries and batch routine diagnostic writes. Safety blocks are saved immediately, even while another HomePod is still responding (#64).
+- Failed reads now record the error location without opening source files on Home Assistant’s event loop (#64).
+- Friendly-name discovery retries start at five minutes and gradually slow to once an hour when the unresolved devices and address hints stay the same. Changes to either reset the delay (#64).
+
+### 🔄 Other changes
+
+- Added offline coverage for HomeKit event delivery and isolated authentication checks (#68).
 
 ## v1.5.2 - 2026-12-18
 
