@@ -1,8 +1,9 @@
 """Optional name discovery must not delay fresh sensor startup."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 import json
 import linecache
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiohomekit.exceptions import AuthenticationError, IncorrectPairingIdError, InvalidSignatureError
 from homeassistant import loader
 from homeassistant.components import sensor as core_sensor
 from homeassistant.config_entries import ConfigEntryState
@@ -29,9 +31,15 @@ from custom_components.homepod_sensor_link.provisioning import make_owned
 from custom_components.homepod_sensor_link.sensor import Measurement
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, SafetyFailure
 from custom_components.homepod_sensor_link.vault import Vault
+import test_backend_edges as backend_fixtures
 import test_onboarding_v2 as fixtures
 import test_runtime_failures as lifecycle
 from test_boundary_failures import native_config
+
+
+async def stall_until_cancelled(started):
+    started.set()
+    await asyncio.Event().wait()
 
 
 class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
@@ -253,8 +261,132 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.coordinator.data[self.key]["status"], "blocked")
         for entity_id in runtime.entities[self.key].values():
             self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
+        await self.assert_persisted_block(True)
+
+    async def assert_persisted_block(self, expected):
         loaded = await Vault(self.hass).load()
-        self.assertTrue((await loaded.load_states())[self.key]["blocked"])
+        self.assertEqual((await loaded.load_states()).get(self.key, {}).get("blocked", False), expected)
+
+    async def test_cancellation_preserves_recorded_signature_failure_before_connect_returns(self):
+        await self.check_cancelled_connection(InvalidSignatureError("test"), blocked=True)
+
+    async def test_cancellation_allows_rediscovery_after_saved_address_mismatch(self):
+        await self.check_cancelled_connection(IncorrectPairingIdError("test"), blocked=False)
+
+    async def prepare_failed_connection(self):
+        runtime = await self.prepare_published_runtime()
+        runtime.backend = runtime_module.HomeKitBackend(Mock(), Mock())
+        runtime.engine.states[self.key].status = "unreachable"
+        return runtime
+
+    async def check_cancelled_connection(self, error, *, blocked):
+        runtime = await self.prepare_failed_connection()
+        connecting = asyncio.Event()
+
+        pairing = Mock(_ensure_connected=partial(stall_until_cancelled, connecting), shutdown=AsyncMock())
+        pairing.connection.last_connector_error = error
+        with patch("custom_components.homepod_sensor_link.backend.IpPairing", return_value=pairing):
+            async with self.stalled_check(runtime, {self.key}, preflight=False):
+                await connecting.wait()
+        pairing.shutdown.assert_awaited_once()
+        self.assertEqual(runtime.coordinator.data[self.key]["blocked"], blocked)
+        await self.assert_persisted_block(blocked)
+
+    async def test_preflight_cancelled_during_admin_preservation_keeps_rejection_and_checkpoint(self):
+        runtime = await self.prepare_published_runtime()
+        runtime.backend = runtime_module.HomeKitBackend(Mock(), Mock())
+        target = runtime.engine.targets[0]
+        proof = [{"pairingId": target["ha_id"], "publicKey": target["ha_key"], "permissions": 0}]
+        target["expected_pairings"] = proof
+        await self.vault.put(self.key, runtime.records[self.key])
+        connecting = asyncio.Event()
+
+        sensor_session = Mock(_ensure_connected=AsyncMock(), shutdown=AsyncMock())
+        sensor_session.list_accessories_and_characteristics = AsyncMock(
+            return_value=backend_fixtures.BackendEdgeTests.layout()
+        )
+        sensor_session.get_characteristics = AsyncMock(return_value={(1, 2): {"value": 45}, (1, 3): {"value": 21}})
+        admin = Mock(_ensure_connected=partial(stall_until_cancelled, connecting), shutdown=AsyncMock())
+        admin.connection.last_connector_error = AuthenticationError("test")
+        with patch("custom_components.homepod_sensor_link.backend.IpPairing", side_effect=[sensor_session, admin]):
+            async with self.stalled_check(runtime, {self.key}, preflight=True):
+                await connecting.wait()
+        sensor_session.shutdown.assert_awaited_once()
+        admin.shutdown.assert_awaited_once()
+        await self.assert_persisted_block(True)
+        loaded = await Vault(self.hass).load()
+        self.assertEqual(loaded.record(self.key)["target"]["expected_pairings"], proof)
+
+    async def test_retry_publishes_completion_after_early_identity_rejection(self):
+        runtime = await self.prepare_failed_connection()
+        state = runtime.engine.states[self.key]
+        pairing = Mock(_ensure_connected=AsyncMock(side_effect=InvalidSignatureError("test")), shutdown=AsyncMock())
+        pairing.connection.last_connector_error = None
+        with (
+            patch("custom_components.homepod_sensor_link.backend.IpPairing", return_value=pairing),
+            patch.object(runtime_module, "sleep", AsyncMock()),
+        ):
+            await runtime._retry_reads({self.key}, runtime_module.monotonic())
+        self.assertIsNotNone(state.last_completed)
+        self.assertEqual(runtime.coordinator.data[self.key], state.public())
+        self.assertEqual(state.failures, 1)
+        self.assertTrue(state.blocked)
+
+    async def test_retry_invalidates_before_shutdown_for_signature_failure(self):
+        await self.check_stalled_shutdown(InvalidSignatureError("test"), preflight=False, blocked=True)
+
+    async def test_retry_keeps_saved_address_mismatch_recoverable_during_shutdown(self):
+        await self.check_stalled_shutdown(IncorrectPairingIdError("test"), preflight=False, blocked=False)
+
+    async def test_preflight_persists_definitive_identity_failure_before_shutdown(self):
+        await self.check_stalled_shutdown(InvalidSignatureError("test"), preflight=True, blocked=True)
+
+    async def test_preflight_keeps_saved_address_mismatch_recoverable_during_shutdown(self):
+        await self.check_stalled_shutdown(IncorrectPairingIdError("test"), preflight=True, blocked=False)
+
+    @asynccontextmanager
+    async def stalled_check(self, runtime, keys, *, preflight):
+        save = runtime.save_state
+        persisted = asyncio.Event()
+
+        async def record_save(snapshot):
+            await save(snapshot)
+            persisted.set()
+
+        with (
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(runtime, "save_state", side_effect=record_save),
+        ):
+            work = runtime.preflight() if preflight else runtime._retry_reads(keys, runtime_module.monotonic())
+            task = asyncio.create_task(work)
+            try:
+                async with asyncio.timeout(2):
+                    yield persisted
+                    self.assertFalse(task.done())
+            finally:
+                task.cancel()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
+            self.assertTrue(task.cancelled())
+
+    async def check_stalled_shutdown(self, error, *, preflight, blocked):
+        runtime = await self.prepare_failed_connection()
+        closing = asyncio.Event()
+
+        pairing = Mock(_ensure_connected=AsyncMock(side_effect=error), shutdown=partial(stall_until_cancelled, closing))
+        pairing.connection.last_connector_error = None
+        with patch("custom_components.homepod_sensor_link.backend.IpPairing", return_value=pairing):
+            async with self.stalled_check(runtime, {self.key}, preflight=preflight) as persisted:
+                await closing.wait()
+                if blocked:
+                    await persisted.wait()
+                self.assertEqual(persisted.is_set(), blocked)
+                self.assertEqual(runtime.coordinator.data[self.key]["blocked"], blocked)
+                issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "access_" + self.key)
+                self.assertEqual(issue is not None, blocked)
+                for entity_id in runtime.entities[self.key].values():
+                    self.assertEqual(self.hass.states.get(entity_id).state == "unavailable", blocked)
+        pairing.connection.transport.close.assert_called_once()
+        await self.assert_persisted_block(blocked)
 
     async def prepare_retry_pair(self, runtime):
         peer = make_owned("retry-peer", self.target["accessory_key"], {})
@@ -269,43 +401,30 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
         return keys
 
     async def test_cancelled_retry_checkpoints_a_block_discovered_before_a_stalled_peer(self):
+        await self.check_stalled_peer(preflight=False)
+
+    async def test_preflight_checkpoints_discovery_rejection_before_stalled_peer(self):
+        await self.check_stalled_peer(preflight=True)
+
+    async def check_stalled_peer(self, *, preflight):
         runtime = await self.prepare_published_runtime()
         keys = await self.prepare_retry_pair(runtime)
 
-        stalled, blocked = asyncio.Event(), asyncio.Event()
-        save = runtime.save_state
+        stalled = asyncio.Event()
 
         async def read(target):
             if target["entry_id"] == self.key:
                 raise SafetyFailure()
-            stalled.set()
-            await asyncio.Event().wait()
-
-        async def record_block(snapshot):
-            await save(snapshot)
-            blocked.set()
+            await stall_until_cancelled(stalled)
 
         self.backend.read_ha.side_effect = read
-        with (
-            patch.object(runtime_module, "sleep", AsyncMock()),
-            patch.object(runtime, "save_state", side_effect=record_block),
-        ):
-            task = asyncio.create_task(runtime._retry_reads(keys, runtime_module.monotonic()))
-            try:
-                async with asyncio.timeout(2):
-                    await stalled.wait()
-                    await blocked.wait()
-                    loaded = await Vault(self.hass).load()
-                    self.assertTrue((await loaded.load_states())[self.key]["blocked"])
-                    self.assertFalse(task.done())
-                    for entity_id in runtime.entities[self.key].values():
-                        self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        self.assertTrue(task.cancelled())
-        loaded = await Vault(self.hass).load()
-        self.assertTrue((await loaded.load_states())[self.key]["blocked"])
+        async with self.stalled_check(runtime, keys, preflight=preflight) as persisted:
+            await stalled.wait()
+            await persisted.wait()
+            await self.assert_persisted_block(True)
+            for entity_id in runtime.entities[self.key].values():
+                self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
+        await self.assert_persisted_block(True)
 
     async def test_simultaneous_retry_blocks_share_a_durable_checkpoint(self):
         _, runtime = await self.make_runtime(recovery=False, phase="active")
@@ -332,8 +451,7 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         async def sleep(_delay):
             if runtime.engine.states[self.key].failures:
-                between_attempts.set()
-                await asyncio.Event().wait()
+                await stall_until_cancelled(between_attempts)
 
         with patch.object(runtime_module, "sleep", sleep):
             runtime.retry_task = asyncio.create_task(runtime._retry_reads({self.key}, runtime_module.monotonic()))
@@ -388,6 +506,29 @@ class StartupPerformanceTests(unittest.IsolatedAsyncioTestCase):
             await runtime._retry_reads({self.key}, runtime_module.monotonic())
             self.assertEqual(clock, 60)
             self.assertEqual(self.backend.read_ha.await_count, 5)
+
+    async def test_overrun_final_slot_still_saves_earlier_retry_diagnostics(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].status = "unreachable"
+        clock = 0
+
+        async def slow_read(target):
+            nonlocal clock
+            clock = 65
+            raise TimeoutError
+
+        self.backend.read_ha.side_effect = slow_read
+        with (
+            patch.object(runtime_module, "monotonic", lambda: clock),
+            patch.object(runtime_module, "sleep", AsyncMock()),
+            patch.object(runtime, "save_state", wraps=runtime.save_state) as save,
+        ):
+            await runtime._retry_reads({self.key}, 0)
+        self.backend.read_ha.assert_awaited_once()
+        save.assert_awaited_once()
+        loaded = await Vault(self.hass).load()
+        self.assertEqual((await loaded.load_states())[self.key]["failures"], 1)
 
     async def test_delayed_retry_task_and_late_wakeup_skip_missed_slots(self):
         _, runtime = await self.make_runtime(recovery=False, phase="active")

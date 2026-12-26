@@ -416,6 +416,28 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.pending_tasks, {})
         self.backend.restore_missing.assert_not_awaited()
 
+    @asynccontextmanager
+    async def record_reports(self, config, runtime):
+        platform = fixtures.sensor_platform(self.hass, config)
+        entities = []
+        for target in runtime.targets:
+            entities.extend(sensor.Measurement(runtime, target, kind) for kind in ("temperature", "humidity"))
+            entities.append(sensor.RecoveryStatus(runtime, target))
+        reports = []
+        original = DeviceSensor.async_write_ha_state
+
+        def report(entity):
+            reports.append((entity.key, type(entity)))
+            original(entity)
+
+        try:
+            with patch.object(DeviceSensor, "async_write_ha_state", report):
+                await platform.async_add_entities(entities)
+                reports.clear()
+                yield reports
+        finally:
+            await platform.async_reset()
+
     async def test_actual_entity_reports_scale_linearly_and_stay_fresh(self):
         for count in (1, 16, 64):
             with self.subTest(devices=count):
@@ -429,22 +451,8 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                     runtime.records[target["entry_id"]] = {"target": target, "phase": "active"}
                 runtime.sync_targets()
                 runtime.coordinator.async_set_updated_data(runtime.engine.snapshot())
-                platform = fixtures.sensor_platform(self.hass, config)
-                entities = []
-                for target in runtime.targets:
-                    entities.extend(sensor.Measurement(runtime, target, kind) for kind in ("temperature", "humidity"))
-                    entities.append(sensor.RecoveryStatus(runtime, target))
-                reports = []
-                original = DeviceSensor.async_write_ha_state
-
-                def report(entity):
-                    reports.append(entity.key)
-                    original(entity)
-
                 try:
-                    with patch.object(DeviceSensor, "async_write_ha_state", report):
-                        await platform.async_add_entities(entities)
-                        reports.clear()
+                    async with self.record_reports(config, runtime) as reports:
                         # Reproduce the previous per-sample global broadcast
                         # against the same actual entities for a count baseline.
                         for target in runtime.targets:
@@ -459,7 +467,7 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                             for target in runtime.targets:
                                 start = len(reports)
                                 runtime.publish(target, {"temperature": 21, "humidity": 45})
-                                self.assertEqual(reports[start:], [target["entry_id"]] * 2)
+                                self.assertEqual(reports[start:], [(target["entry_id"], sensor.Measurement)] * 2)
                                 await runtime.verify_publication(target)
                             snapshot.assert_not_called()
                         self.assertEqual(len(reports), 2 * count)
@@ -470,23 +478,14 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                         self.hass.states.async_remove(missing)
                         with self.assertRaisesRegex(OSError, "sensor_reports_not_fresh"):
                             await runtime.verify_publication(self.target)
-                        await platform.async_reset()
-                        self.assertEqual(runtime.measurement_listeners, {})
-                        self.assertEqual(runtime.entities[self.key], {})
+                    self.assertEqual(runtime.measurement_listeners, {})
+                    self.assertEqual(runtime.entities[self.key], {})
                 finally:
-                    await platform.async_reset()
                     await runtime.stop()
 
     async def test_read_retries_report_only_the_failed_device_and_coalesce_journal_io(self):
         config, runtime = await self.make_runtime(recovery=False, phase="active")
         self.addAsyncCleanup(runtime.stop)
-        original = DeviceSensor.async_write_ha_state
-        reports = []
-
-        def report(entity):
-            reports.append(entity.key)
-            original(entity)
-
         for count in (1, 16, 64):
             with self.subTest(devices=count):
                 for index in range(len(runtime.records), count):
@@ -498,38 +497,23 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 runtime.sync_targets()
                 runtime.engine.states[self.key].status = "unreachable"
                 runtime.coordinator.async_set_updated_data(runtime.engine.snapshot())
-                platform = fixtures.sensor_platform(self.hass, config)
-                entities = [
-                    entity
-                    for target in runtime.targets
-                    for entity in (
-                        sensor.RecoveryStatus(runtime, target),
-                        sensor.Measurement(runtime, target, "temperature"),
-                        sensor.Measurement(runtime, target, "humidity"),
-                    )
-                ]
                 self.backend.read_ha.reset_mock()
                 self.backend.read_ha.side_effect = TimeoutError
-                try:
+                async with self.record_reports(config, runtime) as reports:
                     with (
-                        patch.object(DeviceSensor, "async_write_ha_state", report),
                         patch.object(coordinator, "sleep", AsyncMock()),
                         patch.object(vault_module, "_write", wraps=vault_module._write) as write,
                         patch.object(vault_module.os, "fsync", wraps=vault_module.os.fsync) as fsync,
                     ):
-                        await platform.async_add_entities(entities)
-                        reports.clear()
                         failed = runtime.engine.states[self.key]
                         before = failed.failures
                         await runtime._retry_reads({self.key}, coordinator.monotonic())
                         self.assertEqual(self.backend.read_ha.await_count, 3)
-                        self.assertEqual(reports, [self.key] * 3)
+                        self.assertEqual(reports, [(self.key, sensor.RecoveryStatus)] * 3)
                         self.assertEqual(runtime.coordinator.data[self.key]["failures"], before + 3)
                         write.assert_called_once()
                         self.assertEqual(fsync.call_count, 2)
                         self.assertEqual(await self.vault.load_states(), runtime.engine.snapshot())
-                finally:
-                    await platform.async_reset()
 
     async def test_removal_readd_cleans_notifications_and_platform_inventory(self):
         config, runtime = await self.make_runtime()

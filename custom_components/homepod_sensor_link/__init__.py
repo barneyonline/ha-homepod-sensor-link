@@ -49,6 +49,28 @@ NAME_RETRY_MAX_INTERVAL = timedelta(hours=1)
 GENERIC_SENSOR_NAME = re.compile(r"HomePodSensor(?: [0-9]+ [0-9a-f]+)?", re.IGNORECASE)
 
 
+@dataclass
+class _NameRetrySchedule:
+    """Back off only while unresolved identities and all peers' hints are stable."""
+
+    accessories: frozenset[str] = frozenset()
+    endpoints: dict[str, tuple[str, ...]] | None = None
+    delay: timedelta = NAME_RETRY_INTERVAL
+    next_retry: float = 0.0
+
+    def claim_if_due(self, accessories: set[str], endpoints: dict[str, tuple[str, ...]], now: float) -> bool:
+        if self.accessories != accessories or self.endpoints != endpoints:
+            self.accessories = frozenset(accessories)
+            self.endpoints = endpoints
+            self.delay = NAME_RETRY_INTERVAL
+        elif now < self.next_retry:
+            return False
+        else:
+            self.delay = min(self.delay * 2, NAME_RETRY_MAX_INTERVAL)
+        self.next_retry = now + self.delay.total_seconds()
+        return True
+
+
 @dataclass(frozen=True)
 class _EntryCleanup:
     entry: HomePodConfigEntry
@@ -311,19 +333,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
             # Optional metadata must not interrupt sensor monitoring.
             return
 
-    last_name_retry_inputs: tuple[frozenset[str], frozenset[tuple[str, tuple[str, ...]]]] | None = None
-    name_retry_delay = NAME_RETRY_INTERVAL
-    next_name_retry = 0.0
+    name_retries = _NameRetrySchedule()
 
     @callback
     def retry_names(_now: datetime) -> None:
-        nonlocal last_name_retry_inputs, name_retry_delay, next_name_retry
+        nonlocal name_retries
         task = runtime.name_refresh_task
         if task is None or not task.done():
             return
         generic = records_with_generic_names()
         if not generic:
-            last_name_retry_inputs = None
+            name_retries = _NameRetrySchedule()
             return
         accessories = {record["target"]["accessory_id"].lower() for record in generic.values()}
         # Named peers can still disprove an association. Only back off the
@@ -331,16 +351,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomePodConfigEntry) -> b
         endpoints = {
             key: tuple(discovery_hosts(record["target"].get("pairing", {}))) for key, record in runtime.records.items()
         }
-        inputs = (frozenset(accessories), frozenset(endpoints.items()))
-        now = monotonic()
-        if inputs != last_name_retry_inputs:
-            last_name_retry_inputs = inputs
-            name_retry_delay = NAME_RETRY_INTERVAL
-        elif now < next_name_retry:
+        if not name_retries.claim_if_due(accessories, endpoints, monotonic()):
             return
-        else:
-            name_retry_delay = min(name_retry_delay * 2, NAME_RETRY_MAX_INTERVAL)
-        next_name_retry = now + name_retry_delay.total_seconds()
         hosts = list(dict.fromkeys(host for addresses in endpoints.values() for host in addresses))
         runtime.name_refresh_task = entry.async_create_background_task(
             hass, update_names(accessories=accessories, hosts=hosts), "HomePod Sensor Link name retry"

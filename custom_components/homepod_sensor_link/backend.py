@@ -32,7 +32,13 @@ from zeroconf.asyncio import AsyncServiceInfo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .accessory import ClimateSample, parse_inventory
-from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, PairingFingerprint, canonical
+from .engine import (
+    AuthenticationFailure,
+    SafetyFailure,
+    RecoveryPaused,
+    PairingFingerprint,
+    canonical,
+)
 
 
 # Each concurrent read owns its trace. Never include an endpoint or payload.
@@ -40,6 +46,9 @@ INITIAL_STAGE: ReadStage = "connection"
 INITIAL_ROUTE: ReadRoute = "saved"
 read_stage: ContextVar[ReadStage] = ContextVar("read_stage", default=INITIAL_STAGE)
 read_route: ContextVar[ReadRoute] = ContextVar("read_route", default=INITIAL_ROUTE)
+
+# Runtime reads can act on a definitive rejection before connector cleanup stalls.
+session_rejected: ContextVar[Callable[[], None] | None] = ContextVar("session_rejected", default=None)
 
 
 @contextmanager
@@ -60,6 +69,23 @@ ListPairingsPermissionDenied = UnpairedError
 
 class AccessoryIdMismatch(SafetyFailure):
     """The contacted endpoint belongs to a different accessory ID."""
+
+
+def _session_failure(error: BaseException, last: Exception | None, source: bool) -> BaseException:
+    """Classify the caller and connector evidence even when cancellation wins."""
+    if isinstance(error, (IncorrectPairingIdError, InvalidSignatureError)) or isinstance(
+        last, (IncorrectPairingIdError, InvalidSignatureError)
+    ):
+        if isinstance(error, (AuthenticationError, InvalidSignatureError)) or isinstance(
+            last, (AuthenticationError, InvalidSignatureError)
+        ):
+            return SafetyFailure("accessory_identity_changed")
+        return AccessoryIdMismatch("accessory_identity_changed")
+    if isinstance(error, AuthenticationError) or isinstance(last, AuthenticationError):
+        if source:
+            return SafetyFailure("recovery_identity_rejected")
+        return AuthenticationFailure()
+    return error
 
 
 def check_current(target: Target) -> Data:
@@ -190,7 +216,9 @@ class HomeKitBackend:
         else:
             async with AsyncExitStack() as stack:
                 try:
-                    pairing = await stack.enter_async_context(self._session(target, source, saved, 2))
+                    pairing = await stack.enter_async_context(
+                        self._session(target, source, saved, 2, allow_rediscovery=True)
+                    )
                 except AccessoryIdMismatch:
                     # DHCP may have reassigned this hint to another accessory.
                     # Require a matched discovery before trying the pinned ID.
@@ -213,33 +241,30 @@ class HomeKitBackend:
 
     @asynccontextmanager
     async def _session(
-        self, target: Target, source: bool, endpoint: Data, connect_timeout: float
+        self, target: Target, source: bool, endpoint: Data, connect_timeout: float, *, allow_rediscovery: bool = False
     ) -> AsyncIterator[IpPairing]:
         data = check_current(target)
         data.update(endpoint)
         if source:
             data.update(target["source"])
         pairing = IpPairing(self.controller, cast(AbstractPairingData, data))
+        definitive_failure = False
         try:
             async with asyncio.timeout(35):
                 async with asyncio.timeout(connect_timeout):
                     await cast(Callable[[], Awaitable[None]], pairing._ensure_connected)()
+                allow_rediscovery = False
                 yield pairing
-        except Exception as error:
-            last = pairing.connection.last_connector_error
-            if isinstance(error, (IncorrectPairingIdError, InvalidSignatureError)) or isinstance(
-                last, (IncorrectPairingIdError, InvalidSignatureError)
-            ):
-                if isinstance(error, (AuthenticationError, InvalidSignatureError)) or isinstance(
-                    last, (AuthenticationError, InvalidSignatureError)
-                ):
-                    raise SafetyFailure("accessory_identity_changed") from None
-                raise AccessoryIdMismatch("accessory_identity_changed") from None
-            if isinstance(error, AuthenticationError) or isinstance(last, AuthenticationError):
-                if source:
-                    raise SafetyFailure("recovery_identity_rejected") from None
-                raise AuthenticationFailure() from None
-            raise
+        except (Exception, asyncio.CancelledError) as error:
+            # The connector can record a rejection before its waiter resumes.
+            # A saved address alone can still be reassigned to a different ID.
+            failure = _session_failure(error, pairing.connection.last_connector_error, source)
+            definitive_failure = isinstance(failure, SafetyFailure) and not (
+                allow_rediscovery and isinstance(failure, AccessoryIdMismatch)
+            )
+            if isinstance(error, asyncio.CancelledError) or failure is error:
+                raise
+            raise failure from None
         finally:
             # aiohomekit awaits its connector task again during close. If that
             # task already failed, shutdown re-raises its original exception and
@@ -247,18 +272,25 @@ class HomeKitBackend:
             # the primary result (including cancellation), and finish closing
             # the transport even when connector cleanup raises.
             primary_error = sys.exception()
+            rejected = session_rejected.get()
             try:
-                await pairing.shutdown()
+                try:
+                    if definitive_failure and rejected is not None:
+                        rejected()
+                finally:
+                    await pairing.shutdown()
                 # aiohomekit suppresses CancelledError while draining its
                 # connector, including cancellation of this enclosing task.
                 # Finish closing first, then preserve the caller's cancellation.
                 if cast(asyncio.Task[None], asyncio.current_task()).cancelling():
                     raise asyncio.CancelledError
-            except Exception:
+            except (Exception, asyncio.CancelledError) as cleanup_error:
                 transport = pairing.connection.transport
                 if transport is not None:
                     with suppress(Exception):
                         transport.close()
+                if isinstance(cleanup_error, asyncio.CancelledError):
+                    raise
                 # A List Pairings denial permits trying another controller only after clean shutdown.
                 if primary_error is not None and not isinstance(primary_error, ListPairingsPermissionDenied):
                     raise primary_error from None
