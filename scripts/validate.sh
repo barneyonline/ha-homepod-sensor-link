@@ -21,7 +21,7 @@ docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint my
     "homepod-link-quality:$typing_ha" --cache-dir /tmp/homepod-link-mypy custom_components/homepod_sensor_link
 docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python \
     "homepod-link-quality:$typing_ha" scripts/validate_quality_scale.py
-docker run --rm --network none -v "$PWD:/github/workspace:ro" "$hassfest_image"
+docker run --rm --platform linux/amd64 --network none -v "$PWD:/github/workspace:ro" "$hassfest_image"
 docker run --rm --network none -v "$PWD:/project:ro" -w /project \
     "ghcr.io/astral-sh/ruff:$ruff_version" check --no-cache \
     custom_components tests scripts
