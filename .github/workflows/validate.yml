@@ -182,7 +182,7 @@ jobs:
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          override_branch: ${{ github.head_ref }}
+          override_branch: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || github.event.pull_request.head.label }}
           override_commit: ${{ github.event.pull_request.head.sha }}
           override_pr: ${{ github.event.pull_request.number }}
           slug: barneyonline/ha-homepod-sensor-link
@@ -198,7 +198,7 @@ jobs:
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          override_branch: ${{ github.head_ref }}
+          override_branch: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || github.event.pull_request.head.label }}
           override_commit: ${{ github.event.pull_request.head.sha }}
           override_pr: ${{ github.event.pull_request.number }}
           slug: barneyonline/ha-homepod-sensor-link

@@ -228,6 +228,11 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertEqual(pr_steps[1]["with"], download["with"])
         for main_step, pr_step in zip(secret_steps, pr_steps[2:], strict=True):
             self.assertEqual(main_step["uses"], pr_step["uses"])
+            self.assertEqual(
+                pr_step["with"]["override_branch"],
+                "${{ github.event.pull_request.head.repo.full_name == github.repository "
+                "&& github.head_ref || github.event.pull_request.head.label }}",
+            )
             for key, value in main_step["with"].items():
                 if key != "token":
                     self.assertEqual(pr_step["with"][key], value)
