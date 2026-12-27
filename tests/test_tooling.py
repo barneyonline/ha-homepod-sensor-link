@@ -171,3 +171,33 @@ class TestRunnerSafetyTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error, redirect_stdout(io.StringIO()):
                 run(self.minimum_ha, directory)
             self.assertEqual(error.exception.code, 1)
+
+
+class JUnitTests(unittest.TestCase):
+    def test_parent_status_and_privacy(self):
+        import xml.etree.ElementTree as ET
+        from scripts.junit import Report
+
+        class Sample(unittest.TestCase):
+            def test_nested(self):
+                for value in ("private-one", "private-two"):
+                    with self.subTest(value=value):
+                        self.fail("private-message")
+
+            def test_error(self):
+                raise ValueError("private-error")
+
+            @unittest.skip("private-reason")
+            def test_skip(self):
+                pass
+
+        result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=Report).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Sample)
+        )
+        xml = result.xml()
+        self.assertNotIn("private", xml)
+        suite = ET.fromstring(xml)
+        self.assertEqual(suite.get("tests"), "3")
+        for field in ("failures", "errors", "skipped"):
+            self.assertEqual(suite.get(field), "1")
+        self.assertIsNotNone(suite.find("testcase[@name='test_nested']/failure"))

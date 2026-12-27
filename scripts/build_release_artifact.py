@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 from zipfile import ZipFile
 
 try:
@@ -100,6 +101,18 @@ def build(directory, expected_sha, root=ROOT):
     print("Scanned development package, checksum and source provenance verified; no tag or release created.")
 
 
+def verify_download(directory: Path, expected_sha: str) -> None:
+    """Compare downloaded bytes to a clean rebuild independent of the supplied digest."""
+    evidence = verify(directory, expected_sha)
+    with tempfile.TemporaryDirectory() as temporary:
+        rebuilt = Path(temporary)
+        build(rebuilt, expected_sha)
+        archive = evidence["archive"]
+        for name in (archive, archive + ".sha256", "package-evidence.json"):
+            if (directory / name).read_bytes() != (rebuilt / name).read_bytes():
+                raise ValueError("Downloaded artifact differs from the reviewed source")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -108,7 +121,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected-sha", required=True)
     args = parser.parse_args()
     if args.verify_dir:
-        verify(args.verify_dir, args.expected_sha)
+        verify_download(args.verify_dir, args.expected_sha)
         print("Downloaded development artifact matches its source commit, checksum and archive contract.")
     else:
         build(args.output, args.expected_sha)

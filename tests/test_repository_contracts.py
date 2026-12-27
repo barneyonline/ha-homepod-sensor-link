@@ -156,7 +156,7 @@ class RepositoryContractTests(unittest.TestCase):
                     elif (path.name, name) == ("validate.yml", "pr-reports"):
                         self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
                         self.assertIn("github.event_name == 'pull_request'", job["if"])
-                        self.assertEqual(job["needs"], ["changes", "repository-checks"])
+                        self.assertEqual(job["needs"], ["changes", "validate", "repository-checks"])
                         self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.event.pull_request.base.sha }}")
                         for step in job["steps"][1:]:
                             self.assertTrue(
@@ -221,8 +221,16 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertNotIn("use_oidc", upload["with"])
         download = next(step for step in job["steps"] if step["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(
-            download["with"], {"name": "homepod-link-coverage-${{ github.run_attempt }}", "path": "coverage"}
+            download["with"],
+            {"artifact-ids": "${{ needs.validate.outputs.report_id }}", "merge-multiple": "true", "path": "coverage"},
         )
+        pr_steps = workflow["jobs"]["pr-reports"]["steps"]
+        self.assertEqual(pr_steps[1]["with"], download["with"])
+        for main_step, pr_step in zip(secret_steps, pr_steps[2:], strict=True):
+            self.assertEqual(main_step["uses"], pr_step["uses"])
+            for key, value in main_step["with"].items():
+                if key != "token":
+                    self.assertEqual(pr_step["with"][key], value)
         self.assertTrue(all("uses" in step and "run" not in step for step in job["steps"]))
         settings = yaml.safe_load((ROOT / "codecov.yml").read_text())
         for status in ("project", "patch"):

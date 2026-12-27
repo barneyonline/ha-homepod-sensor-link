@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
-from scripts.build_release_artifact import build, verify
+from scripts.build_release_artifact import build, verify, verify_download
 
 SHA = "a" * 40
 
@@ -80,6 +80,16 @@ class ArtifactTests(unittest.TestCase):
                 self.fixture(root, {name: "disposable"})
                 with self.assertRaises(ValueError):
                     verify(root, SHA)
+
+    def test_matching_digest_does_not_prove_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixture(root, {"custom_components/homepod_sensor_link/extra.py": "unexpected"})
+            with patch("scripts.build_release_artifact.build", side_effect=lambda path, sha: self.fixture(path)):
+                with self.assertRaisesRegex(ValueError, "reviewed source"):
+                    verify_download(root, SHA)
+                self.fixture(root)
+                verify_download(root, SHA)
 
     def test_corrupted_archive_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as folder:
