@@ -1,16 +1,11 @@
 name: Validate with current hassfest
 'on':
-  push:
-    branches:
-    - main
-  pull_request: {}
   workflow_dispatch: {}
-  schedule:
-  - cron: 43 4 * * 1
+  workflow_call: {}
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: hassfest-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   validate:
