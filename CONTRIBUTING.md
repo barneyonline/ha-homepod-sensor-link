@@ -80,3 +80,23 @@ Use generated disposable identities and documentation-only endpoints. Never comm
 `python3 scripts/check_public_content.py --history --require-git` audits working files, staged content and reachable history. Missing Git metadata is fatal; synthetic fixtures do not establish the missing initial development provenance. Review staged file lists and diffs as well as scanner output.
 
 `python3 scripts/package.py --output /tmp/homepod-sensor-link-local.zip` creates a deterministic single-component archive and SHA-256 sidecar after scanning its exact bytes. Keep real credentials and evidence out of artifacts. Automated tests, hosted checks, publication, installation and real-device verification are separate outcomes.
+
+## How to contribute
+
+Use the GitHub issue forms for bugs, device support gaps and suggestions. Include the Home Assistant and integration versions, steps to reproduce with synthetic data, expected behaviour and observed behaviour. Report security concerns privately through the repository security reporting option when available. Never post private evidence.
+
+Start from current main on a focused feature/, bugfix/ or docs/ branch. Install Git, Python 3 and Docker with a running daemon. Run the focused commands above from the repository root. The complete gate builds its own tooling images. No HomePod or live HA installation is needed.
+
+## Coding and tests
+
+Follow Home Assistant conventions for typed async interfaces, narrow exception handling and lazy logging. Keep blocking operations off the event loop. Distinguish transient transport errors from confirmed authentication failures. Use the pinned Ruff checks in scripts/validate.sh for formatting and lint.
+
+Place regression tests beside related cases in tests/. Reuse synthetic fixtures, assert observable results and exercise cancellation and cleanup. For diagnostics, verify both the expected fields and the absence of sensitive values. For dependency upgrades, check the HA image, bundled aiohomekit and coverage versions together, then rerun the full gate.
+
+## Review and releases
+
+Separate refactors from behaviour changes. Review the staged diff, use an imperative commit subject and complete the PR template with exact commands, results and any remaining risks. For UI changes describe affected strings or use synthetic screenshots. Check hosted results before requesting review.
+
+Add user-facing changes under Unreleased in CHANGELOG.md. Maintainers reconcile the manifest version and changelog at release time, review the independent readiness evidence and verify the package checksum. Tagging, publication and installation require separate decisions. Mark beta releases as pre-releases.
+
+For help, link a sanitised reproduction in a project issue and consult the [Home Assistant developer guides](https://developers.home-assistant.io/).
