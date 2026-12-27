@@ -1,6 +1,11 @@
-name: Release Assets (read-only verification)
+name: Release Assets
 'on':
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      attach:
+        type: boolean
+        default: false
+        description: Attach to an existing published release for this exact main commit
 permissions:
   contents: read
 concurrency:
@@ -11,6 +16,10 @@ jobs:
     uses: ./.github/workflows/release-candidate.yml
   verify:
     needs: prepare
+    outputs:
+      artifact: ${{ needs.prepare.outputs.artifact_name }}
+      tag: ${{ steps.approval.outputs.tag }}
+      digest: ${{ steps.approval.outputs.digest }}
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -32,3 +41,60 @@ jobs:
       env:
         SOURCE_SHA: ${{ github.sha }}
       run: python3 scripts/build_release_artifact.py --expected-sha "$SOURCE_SHA" --verify-dir "$RUNNER_TEMP/verify"
+    - name: Check release readiness and bind version to this commit
+      if: inputs.attach
+      id: approval
+      run: |
+        set -eu
+        docker run --rm --network none -v "$PWD:/project:ro" -w /project --entrypoint python \
+          ghcr.io/home-assistant/home-assistant:2026.12.0 scripts/validate_quality_scale.py --require-release-ready
+        cd "$RUNNER_TEMP/verify"
+        version=$(jq -er .version package-evidence.json)
+        tag="v$version"
+        test "$(git -C "$GITHUB_WORKSPACE" rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "digest=$(sha256sum homepod_sensor_link-*.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  attach:
+    needs: verify
+    if: inputs.attach && github.ref == 'refs/heads/main' && github.repository == 'barneyonline/ha-homepod-sensor-link'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Download only verified bytes
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: ${{ needs.verify.outputs.artifact }}
+        path: assets
+    - name: Attach missing assets and compare published bytes
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ needs.verify.outputs.tag }}
+        DIGEST: ${{ needs.verify.outputs.digest }}
+      run: |
+        set -euo pipefail
+        test -n "$TAG"
+        test -n "$DIGEST"
+        test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+        test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+        file="homepod_sensor_link-${TAG#v}.zip"
+        cd assets
+        printf '%s  %s\n' "$DIGEST" "$file" > "$file.sha256"
+        sha256sum --check "$file.sha256"
+        mkdir downloaded
+        existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+        for asset in "$file" "$file.sha256"; do
+          if grep -Fxq "$asset" <<< "$existing"; then
+            gh release download "$TAG" -p "$asset" -D downloaded
+            cmp "$asset" "downloaded/$asset"
+          fi
+        done
+        for asset in "$file" "$file.sha256"; do
+          if ! grep -Fxq "$asset" <<< "$existing"; then
+            gh release upload "$TAG" "$asset"
+            gh release download "$TAG" -p "$asset" -D downloaded
+            cmp "$asset" "downloaded/$asset"
+          fi
+        done

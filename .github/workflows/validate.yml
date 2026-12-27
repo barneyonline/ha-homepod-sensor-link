@@ -109,6 +109,20 @@ jobs:
           plugins: noop
           cleanup: true
           fail_ci_if_error: true
+      - name: Upload synthetic test results
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: barneyonline/ha-homepod-sensor-link
+          files: coverage/2026.12.0/junit.xml
+          report_type: test_results
+          disable_search: true
+          disable_file_fixes: true
+          disable_safe_directory: true
+          disable_telem: true
+          plugins: noop
+          cleanup: true
+          fail_ci_if_error: true
   compatibility:
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
@@ -141,3 +155,54 @@ jobs:
             docs:skipped|full:success) exit 0 ;;
             *) exit 1 ;;
           esac
+  pr-reports:
+    needs: [changes, repository-checks]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.scope == 'full' && github.repository == 'barneyonline/ha-homepod-sensor-link'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: homepod-link-coverage-${{ github.run_attempt }}
+          path: coverage
+      - name: Upload Python integration coverage
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          override_branch: ${{ github.head_ref }}
+          override_commit: ${{ github.event.pull_request.head.sha }}
+          override_pr: ${{ github.event.pull_request.number }}
+          slug: barneyonline/ha-homepod-sensor-link
+          files: coverage/2026.12.0/coverage.xml
+          disable_search: true
+          disable_file_fixes: true
+          disable_safe_directory: true
+          disable_telem: true
+          plugins: noop
+          cleanup: true
+          fail_ci_if_error: true
+      - name: Upload synthetic test results
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          override_branch: ${{ github.head_ref }}
+          override_commit: ${{ github.event.pull_request.head.sha }}
+          override_pr: ${{ github.event.pull_request.number }}
+          slug: barneyonline/ha-homepod-sensor-link
+          files: coverage/2026.12.0/junit.xml
+          report_type: test_results
+          disable_search: true
+          disable_file_fixes: true
+          disable_safe_directory: true
+          disable_telem: true
+          plugins: noop
+          cleanup: true
+          fail_ci_if_error: true

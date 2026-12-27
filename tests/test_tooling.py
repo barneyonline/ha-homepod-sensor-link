@@ -128,7 +128,13 @@ class TestRunnerSafetyTests(unittest.TestCase):
     minimum_ha = load_validation_config()["home_assistant"][0]
 
     def test_reports_are_exported_with_network_disabled_and_source_read_only(self):
-        payload = {"coverage": {"totals": {"percent_covered": 100}}, "xml": "<coverage/>", "tests": 1, "success": True}
+        payload = {
+            "coverage": {"totals": {"percent_covered": 100}},
+            "xml": "<coverage/>",
+            "junit": "<testsuite/>",
+            "tests": 1,
+            "success": True,
+        }
         with (
             tempfile.TemporaryDirectory() as directory,
             patch(
@@ -138,6 +144,7 @@ class TestRunnerSafetyTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 run(self.minimum_ha, directory)
             self.assertTrue((Path(directory) / "coverage.xml").exists())
+            self.assertEqual((Path(directory) / "junit.xml").read_text(), "<testsuite/>")
             command = docker.call_args.args[0]
             self.assertEqual(command[command.index("--network") + 1], "none")
             self.assertIn(str(ROOT) + ":/project:ro", command)
@@ -150,7 +157,13 @@ class TestRunnerSafetyTests(unittest.TestCase):
             docker.assert_not_called()
 
     def test_a_failed_suite_cannot_be_reported_as_success(self):
-        payload = {"coverage": {"totals": {"percent_covered": 100}}, "xml": "<coverage/>", "tests": 1, "success": False}
+        payload = {
+            "coverage": {"totals": {"percent_covered": 100}},
+            "xml": "<coverage/>",
+            "junit": "<testsuite/>",
+            "tests": 1,
+            "success": False,
+        }
         with (
             tempfile.TemporaryDirectory() as directory,
             patch("scripts.run_tests.subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(payload))),

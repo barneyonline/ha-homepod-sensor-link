@@ -17,6 +17,23 @@ from contextlib import redirect_stdout
 import asyncio
 from importlib.metadata import version
 import coverage
+import xml.etree.ElementTree as ET
+from time import monotonic
+
+junit = ET.Element("testsuite", name="homepod_sensor_link")
+class Report(unittest.TextTestResult):
+    def startTest(self, test):
+        super().startTest(test)
+        self.started = monotonic()
+    def stopTest(self, test):
+        super().stopTest(test)
+        # Only fixed class/method names. Never serialize exception text or subtest data.
+        case = ET.SubElement(junit, "testcase", classname=type(test).__module__ + "." + type(test).__name__,
+                             name=test._testMethodName, time=f"{monotonic()-self.started:.6f}")
+        for items, status in ((self.skipped, "skipped"), (self.errors, "error"), (self.failures, "failure")):
+            if any(item is test for item, _ in items):
+                ET.SubElement(case, status)
+
 expected = json.loads(sys.argv[1])
 assert version("homeassistant") == sys.argv[2]
 assert version("aiohomekit") == expected["aiohomekit"]
@@ -31,11 +48,14 @@ unittest.IsolatedAsyncioTestCase.loop_factory = staticmethod(test_loop)
 cov.start()
 with redirect_stdout(sys.stderr):
     suite = unittest.defaultTestLoader.discover("tests")
-    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    result = unittest.TextTestRunner(verbosity=1, resultclass=Report).run(suite)
 cov.stop()
+junit.attrib.update(tests=str(result.testsRun), failures=str(len(result.failures)),
+                    errors=str(len(result.errors)), skipped=str(len(result.skipped)))
 cov.json_report(outfile="/tmp/coverage.json")
 cov.xml_report(outfile="/tmp/coverage.xml")
 print(json.dumps({"coverage": json.loads(Path("/tmp/coverage.json").read_text()),
+                  "junit": ET.tostring(junit, encoding="unicode"),
                   "xml": Path("/tmp/coverage.xml").read_text(),
                   "tests": result.testsRun, "success": result.wasSuccessful() and not background_errors,
                   "background_errors": len(background_errors)}))
@@ -85,6 +105,7 @@ def run(version, output):
     output.mkdir(parents=True, exist_ok=True)
     (output / "coverage.json").write_text(json.dumps(result["coverage"], indent=2) + "\n")
     (output / "coverage.xml").write_text(result["xml"])
+    (output / "junit.xml").write_text(result["junit"])
     totals = result["coverage"]["totals"]
     print(f"HA {version}: {result['tests']} tests; statement/branch coverage {totals['percent_covered']:.2f}%")
     if result.get("background_errors", 0):
