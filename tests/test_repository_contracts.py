@@ -127,6 +127,10 @@ class RepositoryContractTests(unittest.TestCase):
                 self.assertNotIn("workflow_run", workflow["on"])
                 for name, job in workflow["jobs"].items():
                     if "uses" in job:
+                        if path.name == "validate.yml":
+                            self.assertIn(name, {"hacs", "hassfest"})
+                            self.assertEqual(job, {"uses": f"./.github/workflows/{name}.yml"})
+                            continue
                         self.assertEqual(path.name, "release-assets.yml")
                         self.assertEqual(job["uses"], "./.github/workflows/release-candidate.yml")
                         self.assertNotIn("secrets", job)

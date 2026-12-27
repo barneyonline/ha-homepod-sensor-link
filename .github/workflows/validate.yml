@@ -22,7 +22,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.classify.outputs.scope || 'full' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci_scope.py "$BASE" >> "$GITHUB_OUTPUT"
+  hacs:
+    uses: ./.github/workflows/hacs.yml
+  hassfest:
+    uses: ./.github/workflows/hassfest.yml
   validate:
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,13 +50,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require full public-content audit
-        run: python3 scripts/check_public_content.py --history --require-git
+      - name: Documentation, links, automation and mandatory privacy audit
+        if: needs.changes.outputs.scope == 'docs'
+        run: |
+          python3 scripts/check_public_content.py --history --require-git
+          python3 scripts/check_repository.py
+          sh scripts/validate_automation.sh
       - name: Offline matrix, coverage, repository contracts and formatting
         id: local_validation
+        if: needs.changes.outputs.scope != 'docs'
         env:
           HSL_REPORT_DIR: ${{ runner.temp }}/homepod-link-validation
-        run: sh scripts/validate.sh
+        run: sh scripts/validate.sh --require-git
       - name: Require complete Platinum evidence when requested
         if: ${{ inputs.readiness == 'platinum' || inputs.readiness == 'release' }}
         run: >-
@@ -85,6 +110,8 @@ jobs:
           cleanup: true
           fail_ci_if_error: true
   compatibility:
+    needs: changes
+    if: needs.changes.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -96,3 +123,21 @@ jobs:
         env:
           HA_TAG: ${{ inputs.compatibility_version || 'stable' }}
         run: python3 scripts/compatibility.py "$HA_TAG"
+  repository-checks:
+    name: Repository checks
+    if: always()
+    needs: [changes, validate, compatibility, hacs, hassfest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all applicable checks
+        env:
+          SCOPE: ${{ needs.changes.outputs.scope }}
+          RESULTS: ${{ needs.changes.result }} ${{ needs.validate.result }} ${{ needs.hacs.result }} ${{ needs.hassfest.result }}
+          COMPATIBILITY: ${{ needs.compatibility.result }}
+        run: |
+          test "$RESULTS" = "success success success success"
+          case "$SCOPE:$COMPATIBILITY" in
+            docs:skipped|full:success) exit 0 ;;
+            *) exit 1 ;;
+          esac

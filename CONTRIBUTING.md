@@ -104,3 +104,9 @@ For help, link a sanitised reproduction in a project issue and consult the [Home
 ## Home Assistant compatibility
 
 Run `python3 scripts/compatibility.py` for current stable or append an exact version such as `2026.12.0b2`. Repository checks accepts the same manual compatibility_version input. The image pull requires network access. A fresh offline interpreter profiles imports, then a separate offline process runs the tests. Python deprecations attributed to integration modules fail these checks. Review import timings in the job log. The pinned matrix remains authoritative for coverage.
+
+## CI selection
+
+Repository checks coordinates HACS, current hassfest, compatibility and pinned validation. Only PRs changing recognised root documentation alone use focused link, metadata, privacy, spelling and automation checks alongside HACS and current hassfest. Mixed and unknown paths run the complete suite. Main, scheduled and manual runs use full validation. Release candidates also run the complete pinned gate. The standalone spelling and quality workflows remain available for manual investigation.
+
+For an optional local check, install pre-commit separately and run `pre-commit install` in this checkout. The existing hooks check repository contracts and run the complete offline gate.
