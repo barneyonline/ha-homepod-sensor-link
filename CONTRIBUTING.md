@@ -100,3 +100,7 @@ Separate refactors from behaviour changes. Review the staged diff, use an impera
 Add user-facing changes under Unreleased in CHANGELOG.md. Maintainers reconcile the manifest version and changelog at release time, review the independent readiness evidence and verify the package checksum. Tagging, publication and installation require separate decisions. Mark beta releases as pre-releases.
 
 For help, link a sanitised reproduction in a project issue and consult the [Home Assistant developer guides](https://developers.home-assistant.io/).
+
+## Home Assistant compatibility
+
+Run `python3 scripts/compatibility.py` for current stable or append an exact version such as `2026.12.0b2`. Repository checks accepts the same manual compatibility_version input. The image pull requires network access. A fresh offline interpreter profiles imports, then a separate offline process runs the tests. Python deprecations attributed to integration modules fail these checks. Review import timings in the job log. The pinned matrix remains authoritative for coverage.

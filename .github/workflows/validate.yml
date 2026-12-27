@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      compatibility_version:
+        description: HA image tag (stable or an exact release or beta)
+        type: string
+        default: stable
       readiness:
         description: Gate to enforce after local validation
         type: choice
@@ -80,3 +84,15 @@ jobs:
           plugins: noop
           cleanup: true
           fail_ci_if_error: true
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Profile imports and test against current Home Assistant
+        env:
+          HA_TAG: ${{ inputs.compatibility_version || 'stable' }}
+        run: python3 scripts/compatibility.py "$HA_TAG"
