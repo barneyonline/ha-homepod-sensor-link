@@ -153,6 +153,22 @@ class RepositoryContractTests(unittest.TestCase):
                         self.assertEqual(job["steps"][0]["with"]["ref"], "main")
                         self.assertNotIn("github.event.pull_request.head", json.dumps(job))
                         self.assertNotIn("github.head_ref", json.dumps(job))
+                    elif (path.name, name) == ("validate.yml", "pr-reports"):
+                        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
+                        self.assertIn("github.event_name == 'pull_request'", job["if"])
+                        self.assertEqual(job["needs"], ["changes", "validate", "repository-checks"])
+                        self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.event.pull_request.base.sha }}")
+                        for step in job["steps"][1:]:
+                            self.assertTrue(
+                                step["uses"].startswith(("actions/download-artifact@", "codecov/codecov-action@"))
+                            )
+                            self.assertNotIn("run", step)
+                    elif (path.name, name) == ("release-assets.yml", "attach"):
+                        self.assertEqual(job["permissions"], {"contents": "write"})
+                        self.assertEqual(job["needs"], "verify")
+                        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+                        self.assertIn("inputs.attach", job["if"])
+                        self.assertNotIn("actions/checkout", json.dumps(job))
                     else:
                         self.assertNotIn("write", job.get("permissions", {}).values())
                     if name != "codecov":
@@ -184,10 +200,12 @@ class RepositoryContractTests(unittest.TestCase):
             "&& github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}",
         )
         self.assertNotIn("env", job)
-        self.assertEqual(json.dumps(workflow).count("secrets."), 1)
+        self.assertEqual(json.dumps(workflow).count("secrets."), 2)
         self.assertNotIn("secrets.", json.dumps(workflow["jobs"]["validate"]))
         secret_steps = [step for step in job["steps"] if "secrets." in json.dumps(step)]
-        self.assertEqual(len(secret_steps), 1)
+        self.assertEqual(len(secret_steps), 2)
+        self.assertEqual(secret_steps[1]["with"]["report_type"], "test_results")
+        self.assertEqual(secret_steps[1]["with"]["files"], "coverage/2026.12.0/junit.xml")
         upload = secret_steps[0]
         self.assertTrue(upload["uses"].startswith("codecov/codecov-action@"))
         self.assertEqual(upload["with"]["token"], "${{ secrets.CODECOV_TOKEN }}")
@@ -203,8 +221,21 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertNotIn("use_oidc", upload["with"])
         download = next(step for step in job["steps"] if step["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(
-            download["with"], {"name": "homepod-link-coverage-${{ github.run_attempt }}", "path": "coverage"}
+            download["with"],
+            {"artifact-ids": "${{ needs.validate.outputs.report_id }}", "merge-multiple": "true", "path": "coverage"},
         )
+        pr_steps = workflow["jobs"]["pr-reports"]["steps"]
+        self.assertEqual(pr_steps[1]["with"], download["with"])
+        for main_step, pr_step in zip(secret_steps, pr_steps[2:], strict=True):
+            self.assertEqual(main_step["uses"], pr_step["uses"])
+            self.assertEqual(
+                pr_step["with"]["override_branch"],
+                "${{ github.event.pull_request.head.repo.full_name == github.repository "
+                "&& github.head_ref || github.event.pull_request.head.label }}",
+            )
+            for key, value in main_step["with"].items():
+                if key != "token":
+                    self.assertEqual(pr_step["with"][key], value)
         self.assertTrue(all("uses" in step and "run" not in step for step in job["steps"]))
         settings = yaml.safe_load((ROOT / "codecov.yml").read_text())
         for status in ("project", "patch"):

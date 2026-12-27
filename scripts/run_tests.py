@@ -17,6 +17,7 @@ from contextlib import redirect_stdout
 from scripts.probe_imports import monitor_background_errors
 from importlib.metadata import version
 import coverage
+from scripts.junit import Report
 expected = json.loads(sys.argv[1])
 assert version("homeassistant") == sys.argv[2]
 assert version("aiohomekit") == expected["aiohomekit"]
@@ -26,11 +27,12 @@ background_errors = monitor_background_errors()
 cov.start()
 with redirect_stdout(sys.stderr):
     suite = unittest.defaultTestLoader.discover("tests")
-    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    result = unittest.TextTestRunner(verbosity=1, resultclass=Report).run(suite)
 cov.stop()
 cov.json_report(outfile="/tmp/coverage.json")
 cov.xml_report(outfile="/tmp/coverage.xml")
 print(json.dumps({"coverage": json.loads(Path("/tmp/coverage.json").read_text()),
+                  "junit": result.xml(),
                   "xml": Path("/tmp/coverage.xml").read_text(),
                   "tests": result.testsRun, "success": result.wasSuccessful() and not background_errors,
                   "background_errors": len(background_errors)}))
@@ -80,6 +82,7 @@ def run(version, output):
     output.mkdir(parents=True, exist_ok=True)
     (output / "coverage.json").write_text(json.dumps(result["coverage"], indent=2) + "\n")
     (output / "coverage.xml").write_text(result["xml"])
+    (output / "junit.xml").write_text(result["junit"])
     totals = result["coverage"]["totals"]
     print(f"HA {version}: {result['tests']} tests; statement/branch coverage {totals['percent_covered']:.2f}%")
     if result.get("background_errors", 0):

@@ -128,7 +128,13 @@ class TestRunnerSafetyTests(unittest.TestCase):
     minimum_ha = load_validation_config()["home_assistant"][0]
 
     def test_reports_are_exported_with_network_disabled_and_source_read_only(self):
-        payload = {"coverage": {"totals": {"percent_covered": 100}}, "xml": "<coverage/>", "tests": 1, "success": True}
+        payload = {
+            "coverage": {"totals": {"percent_covered": 100}},
+            "xml": "<coverage/>",
+            "junit": "<testsuite/>",
+            "tests": 1,
+            "success": True,
+        }
         with (
             tempfile.TemporaryDirectory() as directory,
             patch(
@@ -138,6 +144,7 @@ class TestRunnerSafetyTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 run(self.minimum_ha, directory)
             self.assertTrue((Path(directory) / "coverage.xml").exists())
+            self.assertEqual((Path(directory) / "junit.xml").read_text(), "<testsuite/>")
             command = docker.call_args.args[0]
             self.assertEqual(command[command.index("--network") + 1], "none")
             self.assertIn(str(ROOT) + ":/project:ro", command)
@@ -150,7 +157,13 @@ class TestRunnerSafetyTests(unittest.TestCase):
             docker.assert_not_called()
 
     def test_a_failed_suite_cannot_be_reported_as_success(self):
-        payload = {"coverage": {"totals": {"percent_covered": 100}}, "xml": "<coverage/>", "tests": 1, "success": False}
+        payload = {
+            "coverage": {"totals": {"percent_covered": 100}},
+            "xml": "<coverage/>",
+            "junit": "<testsuite/>",
+            "tests": 1,
+            "success": False,
+        }
         with (
             tempfile.TemporaryDirectory() as directory,
             patch("scripts.run_tests.subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(payload))),
@@ -158,3 +171,33 @@ class TestRunnerSafetyTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error, redirect_stdout(io.StringIO()):
                 run(self.minimum_ha, directory)
             self.assertEqual(error.exception.code, 1)
+
+
+class JUnitTests(unittest.TestCase):
+    def test_parent_status_and_privacy(self):
+        import xml.etree.ElementTree as ET
+        from scripts.junit import Report
+
+        class Sample(unittest.TestCase):
+            def test_nested(self):
+                for value in ("private-one", "private-two"):
+                    with self.subTest(value=value):
+                        self.fail("private-message")
+
+            def test_error(self):
+                raise ValueError("private-error")
+
+            @unittest.skip("private-reason")
+            def test_skip(self):
+                pass
+
+        result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=Report).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Sample)
+        )
+        xml = result.xml()
+        self.assertNotIn("private", xml)
+        suite = ET.fromstring(xml)
+        self.assertEqual(suite.get("tests"), "3")
+        for field in ("failures", "errors", "skipped"):
+            self.assertEqual(suite.get(field), "1")
+        self.assertIsNotNone(suite.find("testcase[@name='test_nested']/failure"))
