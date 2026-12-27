@@ -107,6 +107,6 @@ Run `python3 scripts/compatibility.py` for current stable or append an exact ver
 
 ## CI selection
 
-Repository checks coordinates HACS, current hassfest, compatibility and pinned validation. Only PRs changing recognised root documentation alone use focused link, metadata, privacy, spelling and automation checks alongside HACS and current hassfest. Mixed and unknown paths run the complete suite. Main, scheduled and manual runs use full validation. Release candidates also run the complete pinned gate. The standalone spelling and quality workflows remain available for manual investigation.
+Repository checks coordinates HACS, current hassfest, compatibility and pinned validation. Only PRs changing recognised root documentation alone use focused link, metadata, privacy, spelling and automation checks alongside HACS and current hassfest. Mixed and unknown paths run the complete suite. Main, scheduled and manual runs use full validation. Release candidates require the complete pinned gate, stable compatibility, HACS and current hassfest before packaging. The standalone spelling and quality workflows remain available for manual investigation.
 
 For an optional local check, install pre-commit separately and run `pre-commit install` in this checkout. The existing hooks check repository contracts and run the complete offline gate.

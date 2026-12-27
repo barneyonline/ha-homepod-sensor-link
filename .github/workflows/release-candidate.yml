@@ -12,10 +12,17 @@ concurrency:
   group: candidate-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  hacs:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/hacs.yml
+  hassfest:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/hassfest.yml
   package:
+    needs: [hacs, hassfest]
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       artifact_name: homepod-link-candidate-${{ github.sha }}-${{ github.run_attempt }}
     steps:
@@ -29,6 +36,8 @@ jobs:
         python-version: '3.14'
     - name: Run full pinned validation and audit actual history
       run: sh scripts/validate.sh --require-git
+    - name: Verify stable Home Assistant compatibility
+      run: python3 scripts/compatibility.py stable
     - name: Build and inspect development artifact
       env:
         SOURCE_SHA: ${{ github.sha }}
