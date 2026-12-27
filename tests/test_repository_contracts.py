@@ -127,9 +127,12 @@ class RepositoryContractTests(unittest.TestCase):
                 self.assertNotIn("workflow_run", workflow["on"])
                 for name, job in workflow["jobs"].items():
                     if "uses" in job:
-                        if path.name == "validate.yml":
+                        if path.name in {"validate.yml", "release-candidate.yml"}:
                             self.assertIn(name, {"hacs", "hassfest"})
-                            self.assertEqual(job, {"uses": f"./.github/workflows/{name}.yml"})
+                            expected = {"uses": f"./.github/workflows/{name}.yml"}
+                            if path.name == "release-candidate.yml":
+                                expected["if"] = "github.ref == 'refs/heads/main'"
+                            self.assertEqual(job, expected)
                             continue
                         self.assertEqual(path.name, "release-assets.yml")
                         self.assertEqual(job["uses"], "./.github/workflows/release-candidate.yml")
@@ -161,6 +164,15 @@ class RepositoryContractTests(unittest.TestCase):
                         if step.get("uses", "").startswith("actions/checkout@"):
                             self.assertEqual(step["with"]["persist-credentials"], "false")
                             self.assertEqual(step["with"]["fetch-depth"], "0")
+
+    def test_candidate_checks_precede_packaging(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-candidate.yml").read_text())
+        job = workflow["jobs"]["package"]
+        self.assertCountEqual(job["needs"], ["hacs", "hassfest"])
+        commands = [step["run"] for step in job["steps"] if "run" in step]
+        build = next(i for i, command in enumerate(commands) if "build_release_artifact.py" in command)
+        self.assertIn("sh scripts/validate.sh --require-git", commands[:build])
+        self.assertIn("python3 scripts/compatibility.py stable", commands[:build])
 
     def test_codecov_secret_is_isolated_to_validated_main_reports(self):
         workflow = yaml.load((ROOT / ".github/workflows/validate.yml").read_text(), Loader=yaml.BaseLoader)
