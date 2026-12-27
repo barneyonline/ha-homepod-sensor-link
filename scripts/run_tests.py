@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 import unittest
 from contextlib import redirect_stdout
-import asyncio
+from scripts.probe_imports import monitor_background_errors
 from importlib.metadata import version
 import coverage
 expected = json.loads(sys.argv[1])
@@ -22,12 +22,7 @@ assert version("homeassistant") == sys.argv[2]
 assert version("aiohomekit") == expected["aiohomekit"]
 assert coverage.__version__ == expected["coverage"][sys.argv[2]]
 cov = coverage.Coverage(data_file="/tmp/homepod-link.coverage")
-background_errors = []
-def test_loop():
-    loop = asyncio.new_event_loop()
-    loop.set_exception_handler(lambda _loop, _context: background_errors.append(True))
-    return loop
-unittest.IsolatedAsyncioTestCase.loop_factory = staticmethod(test_loop)
+background_errors = monitor_background_errors()
 cov.start()
 with redirect_stdout(sys.stderr):
     suite = unittest.defaultTestLoader.discover("tests")
