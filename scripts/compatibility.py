@@ -8,13 +8,13 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def image_for(tag):
+def image_for(tag: str) -> str:
     if tag != "stable" and not re.fullmatch(r"20\d\d\.\d{1,2}\.\d+(?:b\d+)?", tag):
         raise ValueError("Expected stable or an exact HA release or beta")
     return f"ghcr.io/home-assistant/home-assistant:{tag}"
 
 
-def check(tag):
+def check(tag: str) -> None:
     image = image_for(tag)
     subprocess.run(["docker", "pull", image], check=True)
     base = [
