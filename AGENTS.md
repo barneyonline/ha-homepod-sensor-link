@@ -18,3 +18,19 @@
 
 - Use generated disposable identities and documentation-only endpoints in tests and examples. Keep real credentials, identifiers, addresses, exports, logs and private diagnostics out of source, artifacts and tool output.
 - Ordinary development uses offline tests and synthetic fixtures. Live Home Assistant/HomePod access, real keychains or backups, signing and host security changes require separate explicit user direction and the applicable workflows in `CONTRIBUTING.md` and `SECURITY.md`.
+
+## Repository map and coding conventions
+
+- Read the Architecture page linked from CONTRIBUTING.md before cross-cutting work. Runtime code lives in custom_components/homepod_sensor_link/, regression tests in tests/, validation tools in scripts/ and pinned environments in devtools/.
+- Follow existing Home Assistant patterns and use specific exceptions. Keep I/O asynchronous and drain blocking file operations in the executor. Preserve cancellation, cleanup and fresh authentication boundaries.
+- Use typed interfaces, lazy logging and Ruff formatting. Never include raw exceptions or payloads in diagnostics.
+- Test observable HA behaviour, failure paths and teardown with synthetic fixtures. Preserve the recovery, discovery and performance invariants in CONTRIBUTING.md.
+- Change strings.json and translations/en.json together. Check services.yaml when changing an action. Record user-visible changes under Unreleased.
+
+## Pull requests
+
+1. Inspect git status and the diff against the intended base. Preserve unrelated work. Stage named paths and review the staged diff.
+2. Run focused checks from CONTRIBUTING.md during development, then the complete gate on final changes. Report exact commands and evidence gaps.
+3. Use a focused imperative commit subject. When submission is requested, check for an existing PR for the branch before creating one.
+4. Complete the repository PR template with sanitised evidence and rollback considerations. Verify the base, head and hosted checks after submission.
+5. Keep merging, tagging, publication, deployment and device access separate from PR submission.
