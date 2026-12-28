@@ -756,7 +756,9 @@ class HomePodSensorLinkFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return missed | {
             key
             for key in keys
-            if records[key]["phase"] in ("needs_credentials", "blocked")
+            if records[key]["phase"] == "needs_credentials"
+            # Reauth verifies the administrator only. A pairing safety block remains.
+            or (not reauth and records[key]["phase"] == "blocked")
             or (self._action is CredentialAction.TRANSITION and records[key]["phase"] == "transition_required")
             or records[key].get("error") == "verification_failed"
         }

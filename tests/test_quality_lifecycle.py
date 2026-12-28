@@ -12,6 +12,7 @@ from homeassistant.core import CoreState
 
 from custom_components.homepod_sensor_link import sensor
 from custom_components.homepod_sensor_link.config_flow import HomePodSensorLinkFlow
+from custom_components.homepod_sensor_link.audit import AuditResult
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, DeviceState
 from custom_components.homepod_sensor_link.provisioning import make_owned
@@ -195,11 +196,11 @@ class QualityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
             state.recovery_status = "rejected"
             with patch.object(ConfigEntry, "async_start_reauth") as start:
-                await runtime.notify_access(self.target, state, False)
+                await runtime.notify_access(self.target, AuditResult.REJECTED)
                 start.assert_called_once_with(self.hass)
             self.assertIsNotNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
             state.recovery_status = "verified"
-            await runtime.notify_access(self.target, state, True)
+            await runtime.notify_access(self.target, AuditResult.VERIFIED)
             self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
             state.status = "unreachable"
             await runtime.notify(self.target, state, False)

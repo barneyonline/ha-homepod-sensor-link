@@ -24,9 +24,11 @@ class HeartbeatWatchdog:
         hass: HomeAssistant,
         entry_id: str,
         devices: Callable[[], set[str]],
+        device_name: Callable[[str], str],
         active: Callable[[], bool],
     ) -> None:
         self.hass, self.entry_id = hass, entry_id
+        self.device_name = device_name
         self.devices, self.active = devices, active
         # Wall-clock adjustments and persisted timestamps cannot defeat grace
         # or freshness checks. Every load/resume gets a fresh monotonic baseline.
@@ -71,9 +73,11 @@ class HeartbeatWatchdog:
 
     @callback
     def _publish_alert(self) -> None:
-        count = len(self.reported)
-        if count:
-            create_issue(self.hass, ISSUE_ID, ISSUE_ID, self.entry_id, ir.IssueSeverity.WARNING)
+        if self.reported:
+            names = sorted(self.device_name(key) for key in self.reported)
+            create_issue(
+                self.hass, ISSUE_ID, ISSUE_ID, self.entry_id, ir.IssueSeverity.WARNING, {"names": ", ".join(names)}
+            )
         else:
             self.clear_alert()
 

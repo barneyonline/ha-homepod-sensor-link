@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntries, ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from custom_components.homepod_sensor_link import Runtime, async_remove_entry
 from custom_components.homepod_sensor_link.vault import DATA_FILE as KEY_FILE
@@ -25,6 +26,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.hass = HomeAssistant(self.directory.name)
         self.hass.config_entries = ConfigEntries(self.hass, {})
+        dr.async_setup(self.hass)
+        await dr.async_load(self.hass)
         self.hass.state = CoreState.running
         self.entry = ConfigEntry(
             domain="homepod_sensor_link",

@@ -6,7 +6,13 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from custom_components.homepod_sensor_link.accessory import AccessoryInfo, ClimateSample
-from custom_components.homepod_sensor_link.backend import HomeKitBackend, trace_read, read_stage, read_route
+from custom_components.homepod_sensor_link.backend import (
+    HomeKitBackend,
+    SensorIdentityMismatch,
+    trace_read,
+    read_stage,
+    read_route,
+)
 from custom_components.homepod_sensor_link.engine import (
     SafetyFailure,
     RecoveryPaused,
@@ -167,8 +173,18 @@ class BackendEdgeTests(unittest.IsolatedAsyncioTestCase):
             await self.backend.restore_missing(self.target)
         self.pairing.add_pairing.assert_not_called()
 
+    async def test_changed_administrator_key_is_an_identity_failure(self):
+        admin, own = self.pairing_rows()
+        self.target["expected_pairings"] = [admin, own]
+        self.pairing.list_pairings.return_value = [{**admin, "publicKey": own["publicKey"]}]
+        for operation in (self.backend.inspect_recovery, self.backend.restore_missing):
+            with self.assertRaises(SensorIdentityMismatch):
+                await operation(self.target)
+        self.pairing.add_pairing.assert_not_called()
+
     async def test_admin_and_ha_table_pins_are_validated_and_accepted_checkpoint_clears(self):
         admin, own = self.pairing_rows()
+        self.target["expected_pairings"] = [admin, own]
         for rows, reason in (
             ([{**admin, "permissions": 0}], "recovery_admin_changed"),
             ([admin, {**own, "permissions": 1}], "ha_public_key_changed"),

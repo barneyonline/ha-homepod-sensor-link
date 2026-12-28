@@ -13,6 +13,13 @@ from aiohomekit.uuid import normalize_uuid
 from .engine import SafetyFailure
 from .models import Data
 
+
+class SensorInventoryChanged(SafetyFailure):
+    """The authenticated HomePod no longer exposes an unambiguous sensor pair."""
+
+    block_reason = "sensor_inventory_changed"
+
+
 type Address = tuple[int, int]
 
 _SENSOR_TYPES = {
@@ -109,7 +116,7 @@ def parse_inventory(
                 if kind is not None and "pr" in row.get("perms", []):
                     address = (accessory["aid"], row["iid"])
                     if address in measurements:
-                        raise SafetyFailure("ambiguous_sensor_layout")
+                        raise SensorInventoryChanged("ambiguous_sensor_layout")
                     measurements[address] = kind
                     if events is not None and "ev" in row["perms"]:
                         events.enabled.append(address)
@@ -128,9 +135,9 @@ def parse_inventory(
             if type(iid) is int and iid > 0 and (aid, iid) not in measurements:
                 candidates.setdefault(field, []).append((aid, row))
     if set(measurements.values()) != {"temperature", "humidity"}:
-        raise SafetyFailure("sensor_layout_changed")
+        raise SensorInventoryChanged("sensor_layout_changed")
     if len(measurements) != 2:
-        raise SafetyFailure("ambiguous_sensor_layout")
+        raise SensorInventoryChanged("ambiguous_sensor_layout")
     if events is not None:
         for field, matches in candidates.items():
             if len(matches) == 1 and field.endswith("_active"):

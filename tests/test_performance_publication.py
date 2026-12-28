@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.homepod_sensor_link import coordinator, sensor, vault as vault_module
 from custom_components.homepod_sensor_link.credentials import public_targets
+from custom_components.homepod_sensor_link.audit import AuditResult
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, INTERVAL, WINDOW
 from custom_components.homepod_sensor_link.entity import DeviceSensor
 from custom_components.homepod_sensor_link.provisioning import make_owned
@@ -520,13 +521,13 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
         add = Mock()
         unload = []
         peer = "unrelated-device"
-        runtime.notifications[peer] = ("healthy",)
+        runtime.sensor_issues[peer] = ("sensor_access", "Example")
         try:
             with patch.object(type(config), "async_on_unload", side_effect=unload.append):
                 await sensor.async_setup_entry(self.hass, config, add)
             for _ in range(4):
-                runtime.notifications[self.key] = ("failed",)
-                runtime.notifications["access_" + self.key] = ("rejected",)
+                runtime.sensor_issues[self.key] = ("pairing_blocked", "Disposable HomePod")
+                runtime.admin_checks[self.key] = (AuditResult.REJECTED, "Disposable HomePod")
                 ids = [
                     "homepod_sensor_link_" + suffix
                     for suffix in (self.key, self.key + "_recovered", "access_" + self.key)
@@ -538,7 +539,8 @@ class PublicationPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 ) as dismiss:
                     await runtime.remove_device(self.key)
                     self.assertEqual({call.args[1] for call in dismiss.call_args_list}, set(ids))
-                self.assertEqual(runtime.notifications, {peer: ("healthy",)})
+                self.assertNotIn(self.key, runtime.admin_checks)
+                self.assertEqual(runtime.sensor_issues, {peer: ("sensor_access", "Example")})
                 self.assertEqual(runtime.measurement_listeners, {})
                 await self.vault.put(self.key, deepcopy(self.record))
                 await runtime.accept_inventory(

@@ -33,7 +33,9 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.now = 0
         self.devices = {"first", "second"}
         self.active = True
-        self.watchdog = HeartbeatWatchdog(self.hass, self.config.entry_id, lambda: self.devices, lambda: self.active)
+        self.watchdog = HeartbeatWatchdog(
+            self.hass, self.config.entry_id, lambda: self.devices, str, lambda: self.active
+        )
         self.watchdog.clock = lambda: self.now
         self.cancel = Mock()
         timer = patch.object(watchdog_module, "async_track_time_interval", return_value=self.cancel)
@@ -65,6 +67,7 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.issue().severity, ir.IssueSeverity.WARNING)
         self.watchdog.completed("first")
         self.assertEqual(self.watchdog.reported, {"second"})
+        self.assertEqual(self.issue().translation_placeholders, {"names": "second"})
         self.assertIsNotNone(self.issue())
         self.watchdog.check()
         self.create.assert_not_called()

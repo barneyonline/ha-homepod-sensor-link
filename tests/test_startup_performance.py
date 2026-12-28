@@ -269,6 +269,20 @@ class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
         await runtime.verify_publication(self.target)
         return runtime
 
+    async def test_snapshot_failure_withdraws_both_measurements_and_retains_retries(self):
+        runtime = await self.prepare_published_runtime()
+        self.backend.read_ha.side_effect = OSError()
+        await runtime.update()
+        self.assertIsNone(runtime.fresh_reading(self.key))
+        self.assertIn(self.key, runtime._retry_keys)
+        for entity_id in runtime.entities[self.key].values():
+            self.assertEqual(self.hass.states.get(entity_id).state, "unavailable")
+        self.backend.read_ha.side_effect = None
+        self.backend.read_ha.return_value = {"temperature": 23, "humidity": 50}
+        await runtime.update()
+        for entity_id in runtime.entities[self.key].values():
+            self.assertNotEqual(self.hass.states.get(entity_id).state, "unavailable")
+
     async def test_retry_persists_a_safety_block_and_updates_both_measurements(self):
         runtime = await self.prepare_published_runtime()
         runtime.engine.states[self.key].status = "unreachable"
@@ -647,6 +661,9 @@ class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_setup_and_healthy_reports_finish_before_a_stalled_preflight_peer(self):
         self.enable_native_sensor_platform()
         config, peer = await self.prepare_mixed_entry()
+        outages = integration.ConnectionRepairs.for_entry(self.hass, config.entry_id)
+        outages.lost(self.key, "Example HomePod")
+        timer = outages.pending[self.key]
         begun, forwarded, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         forward_platforms = self.hass.config_entries.async_forward_entry_setups
 
@@ -671,6 +688,7 @@ class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(2):
                     await begun.wait()
                     await forwarded.wait()
+                self.assertTrue(timer.cancelled())
                 self.assertTrue(await asyncio.wait_for(asyncio.shield(setup), 2))
                 self.assertIs(config.state, ConfigEntryState.LOADED)
                 runtime = config.runtime_data
@@ -1604,6 +1622,13 @@ class StartupPerformanceTests(StartupFixture, unittest.IsolatedAsyncioTestCase):
         ):
             self.assertFalse(await asyncio.wait_for(self.hass.config_entries.async_setup(config.entry_id), 2))
         self.assertIs(config.state, ConfigEntryState.SETUP_RETRY)
+        outages = config.runtime_data.connections
+        self.assertEqual(len(outages.pending), 2)
+        for key, timer in list(outages.pending.items()):
+            timer.cancel()
+            outages._elapsed(key, "Test HomePod")
+        warning = ir.async_get(self.hass).async_get_issue(DOMAIN, "connection_lost")
+        self.assertEqual(warning.translation_placeholders["count"], "2")
         self.assertEqual(self.backend.read_ha.await_count, 2)
         self.assertEqual(config.runtime_data.entities, {})
         self.assertEqual(config.runtime_data._startup_samples, {})

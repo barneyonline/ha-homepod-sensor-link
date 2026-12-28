@@ -48,7 +48,7 @@ read_stage: ContextVar[ReadStage] = ContextVar("read_stage", default=INITIAL_STA
 read_route: ContextVar[ReadRoute] = ContextVar("read_route", default=INITIAL_ROUTE)
 
 # Runtime reads can act on a definitive rejection before connector cleanup stalls.
-session_rejected: ContextVar[Callable[[], None] | None] = ContextVar("session_rejected", default=None)
+session_rejected: ContextVar[Callable[[SafetyFailure], None] | None] = ContextVar("session_rejected", default=None)
 
 
 @contextmanager
@@ -63,11 +63,26 @@ def trace_read() -> Iterator[None]:
         read_route.reset(route)
 
 
-# aiohomekit reports a List Pairings permission denial as UnpairedError.
-ListPairingsPermissionDenied = UnpairedError
+class ListPairingsPermissionDenied(Exception):
+    """An authenticated List Pairings request was denied."""
 
 
-class AccessoryIdMismatch(SafetyFailure):
+class RecoveryIdentityRejected(SafetyFailure):
+    """A fresh session explicitly rejected the recovery administrator."""
+
+    block_reason = "recovery_identity_rejected"
+
+
+ADMIN_REJECTIONS = (RecoveryIdentityRejected, ListPairingsPermissionDenied)
+
+
+class SensorIdentityMismatch(SafetyFailure):
+    """The accessory or a controller no longer matches its pin."""
+
+    block_reason = "identity_validation_failed"
+
+
+class AccessoryIdMismatch(SensorIdentityMismatch):
     """The contacted endpoint belongs to a different accessory ID."""
 
 
@@ -79,11 +94,11 @@ def _session_failure(error: BaseException, last: Exception | None, source: bool)
         if isinstance(error, (AuthenticationError, InvalidSignatureError)) or isinstance(
             last, (AuthenticationError, InvalidSignatureError)
         ):
-            return SafetyFailure("accessory_identity_changed")
+            return SensorIdentityMismatch("accessory_identity_changed")
         return AccessoryIdMismatch("accessory_identity_changed")
     if isinstance(error, AuthenticationError) or isinstance(last, AuthenticationError):
         if source:
-            return SafetyFailure("recovery_identity_rejected")
+            return RecoveryIdentityRejected("recovery_identity_rejected")
         return AuthenticationFailure()
     return error
 
@@ -100,7 +115,7 @@ def check_current(target: Target) -> Data:
         or data.get("iOSPairingId") != target["ha_id"]
         or str(data.get("iOSDeviceLTPK", "")).lower() != target["ha_key"].lower()
     ):
-        raise SafetyFailure("owned_identity_changed")
+        raise SensorIdentityMismatch("owned_identity_changed")
     try:
         public = (
             Ed25519PrivateKey.from_private_bytes(bytes.fromhex(data["iOSDeviceLTSK"]))
@@ -111,13 +126,16 @@ def check_current(target: Target) -> Data:
         if public != target["ha_key"].lower():
             raise ValueError
     except Exception:
-        raise SafetyFailure("owned_private_key_changed") from None
+        raise SensorIdentityMismatch("owned_private_key_changed") from None
     return data
 
 
 async def _list_pairings(pairing: IpPairing) -> list[PairingRow]:
     """Read the current table through aiohomekit's untyped pairing API."""
-    return await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
+    try:
+        return await cast(Callable[[], Awaitable[list[PairingRow]]], pairing.list_pairings)()
+    except UnpairedError:
+        raise ListPairingsPermissionDenied("list_pairings_denied") from None
 
 
 def _controller_fingerprint(target: Target) -> PairingFingerprint:
@@ -136,6 +154,14 @@ class HomeKitBackend:
         """Validate a fresh table and return its snapshot and pinned controller presence."""
         current = canonical(rows)  # Reject malformed rows and duplicate identifiers first.
         present = any(row.identifier == target["ha_id"] for row in current)
+        source = target["source"]
+        admin = PairingFingerprint.from_pairing_fields(source["iOSPairingId"], source["iOSDeviceLTPK"], 1)
+        if admin not in current:
+            if any(row.identifier == admin.identifier and row.public_key != admin.public_key for row in current):
+                raise SensorIdentityMismatch("administrator_public_key_changed")
+            raise RecoveryIdentityRejected("recovery_admin_changed")
+        if present and _controller_fingerprint(target) not in current:
+            raise SensorIdentityMismatch("ha_public_key_changed")
         if expected := target.get("expected_pairings"):
             for fingerprint, count in canonical(expected).items():
                 if fingerprint.identifier == target["ha_id"] and not present:
@@ -143,11 +169,6 @@ class HomeKitBackend:
                 if current[fingerprint] < count:
                     raise SafetyFailure("existing_pairings_changed")
 
-        source = target["source"]
-        if PairingFingerprint.from_pairing_fields(source["iOSPairingId"], source["iOSDeviceLTPK"], 1) not in current:
-            raise SafetyFailure("recovery_admin_changed")
-        if present and _controller_fingerprint(target) not in current:
-            raise SafetyFailure("ha_public_key_changed")
         return current, present
 
     async def clear_expected(self, target: Target) -> None:
@@ -179,7 +200,7 @@ class HomeKitBackend:
             if await info.async_request(self.zeroconf.zeroconf, 3000):
                 description = HomeKitService.from_service_info(info)
                 if description.id.lower() != identifier:
-                    raise SafetyFailure("advertised_identity_changed")
+                    raise SensorIdentityMismatch("advertised_identity_changed")
                 return self._endpoint(description.addresses, description.port)
         if require_discovery:
             raise OSError("endpoint_unavailable")
@@ -248,7 +269,7 @@ class HomeKitBackend:
         if source:
             data.update(target["source"])
         pairing = IpPairing(self.controller, cast(AbstractPairingData, data))
-        definitive_failure = False
+        definitive_failure: SafetyFailure | None = None
         try:
             async with asyncio.timeout(35):
                 async with asyncio.timeout(connect_timeout):
@@ -259,9 +280,10 @@ class HomeKitBackend:
             # The connector can record a rejection before its waiter resumes.
             # A saved address alone can still be reassigned to a different ID.
             failure = _session_failure(error, pairing.connection.last_connector_error, source)
-            definitive_failure = isinstance(failure, SafetyFailure) and not (
+            if isinstance(failure, SafetyFailure) and not (
                 allow_rediscovery and isinstance(failure, AccessoryIdMismatch)
-            )
+            ):
+                definitive_failure = failure
             if isinstance(error, asyncio.CancelledError) or failure is error:
                 raise
             raise failure from None
@@ -276,7 +298,7 @@ class HomeKitBackend:
             try:
                 try:
                     if definitive_failure and rejected is not None:
-                        rejected()
+                        rejected(definitive_failure)
                 finally:
                     await pairing.shutdown()
                 # aiohomekit suppresses CancelledError while draining its

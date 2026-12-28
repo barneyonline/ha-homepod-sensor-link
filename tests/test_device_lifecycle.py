@@ -258,7 +258,7 @@ class DeviceLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await runtime.set_recovery(self.key, False)
             dismiss.assert_called_once_with(self.hass, DOMAIN + "_access_" + self.key)
         self.assertIsNone(registry.async_get_issue(DOMAIN, issue))
-        self.assertNotIn("access_" + self.key, runtime.notifications)
+        self.assertNotIn(self.key, runtime.admin_checks)
         self.assertFalse(self.hass.states.get(sensor.entity_id).attributes["automatic_recovery"])
         self.assertEqual(await runtime.audit.check(force=True), [])
 

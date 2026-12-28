@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import cast
 from .repairs import ConnectionRepairs, create_issue
 from .models import Data, Target, Record, Snapshot, Readings, Backend, ProvisioningBackend
 from collections.abc import AsyncIterator, Callable, Awaitable, Sequence
@@ -26,6 +26,7 @@ from pathlib import Path
 import stat
 
 from aiohomekit.controller.ip import IpController
+from aiohomekit.exceptions import AccessoryDisconnectedError, AccessoryNotFoundError
 from homeassistant.components import persistent_notification
 from homeassistant.core import CoreState
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -39,13 +40,24 @@ from homeassistant.util import dt as dt_util
 
 from .events import EventStream, StreamSignal
 from .accessory import AccessoryInfo, ClimateSample
-from .backend import HomeKitBackend, check_current, trace_read, read_stage, read_route, session_rejected
-from .audit import RecoveryAudit
+from .backend import (
+    ListPairingsPermissionDenied,
+    ADMIN_REJECTIONS,
+    RecoveryIdentityRejected,
+    HomeKitBackend,
+    check_current,
+    trace_read,
+    read_stage,
+    read_route,
+    session_rejected,
+)
+from .audit import AuditResult, RecoveryAudit, administrator_rejected
 from .credentials import DOMAIN, validate_target
 from .engine import (
     INTERVAL,
     RecoveryEngine,
     StreamCheck,
+    SensorConnectionLost,
     SafetyFailure,
     AuthenticationFailure,
     IncompleteSample,
@@ -156,12 +168,20 @@ def remove_owned_registry(hass: HomeAssistant, entry_id: str, key: str) -> None:
 
 def _clear_administrator_alert(hass: HomeAssistant, key: str) -> None:
     ir.async_delete_issue(hass, DOMAIN, "administrator_" + key)
+    _dismiss_admin_notification(hass, key)
+
+
+def _dismiss_admin_notification(hass: HomeAssistant, key: str) -> None:
     persistent_notification.async_dismiss(hass, DOMAIN + "_access_" + key)
 
 
 def clear_device_issues(hass: HomeAssistant, key: str) -> None:
     _clear_administrator_alert(hass, key)
     ir.async_delete_issue(hass, DOMAIN, "access_" + key)
+    _dismiss_sensor_notifications(hass, key)
+
+
+def _dismiss_sensor_notifications(hass: HomeAssistant, key: str) -> None:
     for suffix in (key, key + "_recovered"):
         persistent_notification.async_dismiss(hass, DOMAIN + "_" + suffix)
 
@@ -178,6 +198,7 @@ def forget_devices(hass: HomeAssistant, entry: HomePodConfigEntry, removed: set[
         },
     )
     for key in removed:
+        ConnectionRepairs.for_entry(hass, entry.entry_id).clear(key)
         remove_owned_registry(hass, entry.entry_id, key)
         clear_device_issues(hass, key)
 
@@ -220,7 +241,8 @@ class Runtime:
         self.store: VaultStates | Store[Snapshot] = (
             VaultStates(vault) if vault else Store(hass, 1, DOMAIN + ".state", private=True, atomic_writes=True)
         )
-        self.notifications: dict[str, tuple[Any, ...]] = {}
+        self.sensor_issues: dict[str, tuple[str, str]] = {}
+        self.admin_checks: dict[str, tuple[AuditResult, str]] = {}
         self.readings: dict[str, tuple[datetime, Readings]] = {}
         self.streams: dict[str, EventStream] = {}
         self._snapshot_reads: set[str] = set()
@@ -240,17 +262,21 @@ class Runtime:
         self._startup_samples: dict[str, _StartupSample] = {}
         self.retry_task: asyncio.Task[None] | None = None
         self._retry_keys: set[str] = set()
+        self._lost_snapshots: set[str] = set()
+        self._denied_checks: set[str] = set()
         self._use_startup_samples = False
         self.setup_pending = False
         self.records: dict[str, Record] = {}
         self.stopped = self.closed = False
         self._stop_lock = asyncio.Lock()
         self._runtime_listener: Callable[[], None] | None = None
-        self.connections = ConnectionRepairs(hass, entry.entry_id, self._device_name)
+        self.connections = ConnectionRepairs.for_entry(hass, entry.entry_id)
+        self._offline_retry = False
         self.watchdog = HeartbeatWatchdog(
             hass,
             entry.entry_id,
             self.monitored_devices,
+            self._device_name,
             lambda: not self.stopped and hass.state == CoreState.running and not conflicting_recovery(hass),
         )
         self.backend = HomeKitBackend(controller, zeroconf_instance)
@@ -270,8 +296,8 @@ class Runtime:
         self.saved = {} if saved is None else saved
         if not isinstance(self.saved, dict):
             raise SafetyFailure("invalid_persisted_state")
-        for state in self.saved.values():
-            DeviceState.restore(state)
+        for saved_state in self.saved.values():
+            DeviceState.restore(saved_state)
         self.records = (
             {key: r for key, r in self.vault.records().items() if key in self.entry.data["device_keys"]}
             if self.vault
@@ -279,8 +305,8 @@ class Runtime:
         )
         for key, record in self.records.items():
             # Retire alerts from versions that also posted persistent notifications.
-            persistent_notification.async_dismiss(self.hass, DOMAIN + "_" + key)
-            persistent_notification.async_dismiss(self.hass, DOMAIN + "_access_" + key)
+            _dismiss_sensor_notifications(self.hass, key)
+            _dismiss_admin_notification(self.hass, key)
             DeviceState.restore(
                 {
                     "attempts": record.get("onboarding_attempts", []),
@@ -311,13 +337,13 @@ class Runtime:
             self.backend.after_write = self.persist_pairing_checkpoint
         # Keep the real backend for audit/provisioning and wrap successful owned
         # samples to publish through actual HA entities before health succeeds.
-        self.engine.backend = Backend(self.read_target, self.backend.restore_missing)
         operations = ProvisioningBackend(
-            self.backend.read_ha,
-            self.backend.restore_missing,
+            partial(self._observe_recovery, self.backend.read_ha),
+            partial(self._observe_recovery, self.backend.restore_missing, administrator=True),
             self.backend.inspect_recovery,
-            self.backend.pairing_present,
+            partial(self._observe_recovery, self.backend.pairing_present, administrator=True),
         )
+        self.engine.backend = Backend(self.read_target, operations.restore_missing)
         self.audit = RecoveryAudit(
             self.engine,
             operations,
@@ -334,6 +360,14 @@ class Runtime:
             config_entry_id=self.entry.entry_id,
         )
         self.sync_targets()
+        # A blocked device can skip the next audit or no longer participate at all.
+        for key, record in self.records.items():
+            if (
+                administrator_rejected(self.engine.states[key])
+                and not record.get("cancelled")
+                and "source" in record["target"]
+            ):
+                await self.notify_access(record["target"], AuditResult.REJECTED)
         self.coordinator.async_set_updated_data(self.engine.snapshot())
         # Disabling every diagnostic/measurement entity must not silently
         # disable the configured five-minute recovery watchdog.
@@ -357,10 +391,8 @@ class Runtime:
         self.watchdog.completed(key)
         state = self.engine.states[key]
         # The engine can defer or skip its alert while automatic repair is pending.
-        if state.status in ("unreachable", "authentication_failed", "blocked"):
-            self._notify_access_status(key, state, False)
-        else:
-            self.connections.clear(key)
+        self._report_access_failure(key, state, completed=True)
+        self._denied_checks.discard(key)
         if self._events_enabled and self._use_startup_samples:
             self._start_if_ready(key)
 
@@ -431,11 +463,11 @@ class Runtime:
                 return
             if kind is StreamSignal.CONNECTION:
                 if stream.connected:
-                    if self.engine.states[key].reason != "discovery_or_read_failed":
-                        self.connections.clear(key)
+                    # A fresh subscription and snapshot resolve the outage only.
+                    self.connections.clear(key)
                     self._report_revisions(key, stream.info)
                 else:
-                    self.connections.lost(key)
+                    self._connection_lost(key)
                 self._report_measurements(key)
             elif kind is not StreamSignal.STATUS:
                 async_dispatcher_send(self.hass, self.measurement_signal(key, kind.value))
@@ -498,6 +530,14 @@ class Runtime:
         for key, record in self.records.items():
             state = self.engine.states.setdefault(key, DeviceState())
             state.attempts = recent_attempts(now, state.attempts, record.get("onboarding_attempts", []))
+            if record.get("cancelled"):
+                self.admin_checks.pop(key, None)
+                _clear_administrator_alert(self.hass, key)
+            if self.is_blocked(key):
+                # A pending device can be blocked before it joins the polling engine.
+                self._access_error(key, "blocked", state.reason if state.blocked else record.get("error"))
+            elif record.get("cancelled") or record["phase"] in ("needs_credentials", "transition_required"):
+                self.connections.clear(key)
         self.watchdog.check()
         self.sync_events()
 
@@ -544,9 +584,7 @@ class Runtime:
                 [
                     (selected[key]["target"], started)
                     for key, started in verified_checks
-                    if selected[key]["phase"] != "blocked"
-                    and selected[key]["target"].get("recovery", True)
-                    and not selected[key].get("cancelled")
+                    if selected[key]["target"].get("recovery", True) and not selected[key].get("cancelled")
                 ]
             )
         if new_prepared_keys:
@@ -722,7 +760,7 @@ class Runtime:
         start = self.hass.loop.time()
         with trace_read():
             try:
-                values = await self.backend.read_ha(target)
+                values = await self._observe_recovery(self.backend.read_ha, target)
             except Exception as error:
                 state.record_failure(
                     {
@@ -733,6 +771,12 @@ class Runtime:
                         "duration_ms": self._elapsed_ms(start),
                     }
                 )
+                if (
+                    state.publication_pending
+                    and isinstance(error, (OSError, AccessoryDisconnectedError, AccessoryNotFoundError))
+                    and not isinstance(error, (IncompleteSample, JournalSyncError))
+                ):
+                    raise SensorConnectionLost() from error
                 raise
             else:
                 state.record_success(self.engine.clock(), self._elapsed_ms(start), read_route.get())
@@ -785,17 +829,19 @@ class Runtime:
             async with self._guard_identity(target["entry_id"]) as checkpoint:
                 try:
                     await self.read_target(target)
-                except IncompleteSample:
-                    # A paired device may still publish its working sensor.
-                    # No startup sample is available to verify or reuse.
-                    state.status, state.auth_failures, state.auth_since = "publication_unavailable", 0, None
+                except (IncompleteSample, ListPairingsPermissionDenied):
+                    # The dedicated login succeeded but there is no publishable sample.
+                    # Leave any unfinished pairing preservation check pending.
+                    state.status, state.reason = "publication_unavailable", None
+                    state.auth_failures, state.auth_since = 0, None
                     return state.status
                 except AuthenticationFailure:
                     state.status = "authentication_failed"
-                    await self.notify(target, state, False)
+                    if self.records[target["entry_id"]]["phase"] in ("active", "verified", "accepted"):
+                        await self.notify(target, state, False)
                     return state.status
-                except SafetyFailure:
-                    state.block_identity()
+                except SafetyFailure as error:
+                    state.block(error)
                     self._state_dirty = True
                     # Discovery can reject an identity before a session exists.
                     # The final probe already has a batch checkpoint below.
@@ -805,8 +851,10 @@ class Runtime:
                     return state.status
                 except Exception:
                     state.status, state.auth_failures, state.auth_since = "unreachable", 0, None
-                    self.connections.lost(target["entry_id"])
+                    self._connection_lost(target["entry_id"])
                     return state.status
+            # Clear any setup-retry warning before a slower peer can delay refresh.
+            self._confirm_sensor_login(target["entry_id"])
             self._startup_samples[target["entry_id"]] = _StartupSample(
                 deepcopy(target),
                 self.readings[target["entry_id"]][0],
@@ -861,6 +909,7 @@ class Runtime:
                 finally:
                     await self._save_preflight_state(handoff_checkpoint)
                 if results and all(result == "unreachable" for result in results):
+                    self._offline_retry = handoff is not None
                     raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="unreachable")
             except BaseException:
                 if handoff is not None and handoff_checkpoint is None:
@@ -968,9 +1017,9 @@ class Runtime:
             return
         # Full checks and read retries share the engine lock. After the audit
         # releases it, any pending retry is asleep and safe to supersede.
-        pending = set[str]()
+        pending, self._lost_snapshots = self._lost_snapshots, set()
         if self.retry_task is not None and not self.retry_task.done():
-            pending = self._retry_keys
+            pending.update(self._retry_keys)
             self.retry_task.cancel()
         # Carry unfinished startup retries through a manual check. Once the
         # retry window ends, leave persistently offline devices on normal polling.
@@ -1059,10 +1108,13 @@ class Runtime:
             # An early rejection can gain completion diagnostics after cleanup.
             self._publish_status(key)
 
-        def reject() -> None:
-            state.block_identity()
+        def reject(error: SafetyFailure) -> None:
+            state.block(error)
+            result = self.audit.record_failure(key, error) if isinstance(error, ADMIN_REJECTIONS) else None
             checkpoint()
-            self._notify_access_status(key, state, False)
+            self._report_access_failure(key, state)
+            if result is not None:
+                self._show_admin_result(self.records[key]["target"], result)
 
         token = session_rejected.set(reject)
         try:
@@ -1174,10 +1226,25 @@ class Runtime:
 
     async def _inspect_device(self, key: str, *, resume: bool = False) -> tuple[Record, Readings | None]:
         try:
-            return await self.provisioner.inspect(key, resume=resume)
+            record, values = await self.provisioner.inspect(key, resume=resume)
         except (asyncio.CancelledError, JournalSyncError):
             self._reload_device(key)
             raise
+        if record["phase"] == "blocked":
+            self._access_error(key, "blocked", record.get("error"))
+            if record.get("error") == RecoveryIdentityRejected.block_reason:
+                await self.save_state(self.engine.snapshot())
+        elif values:
+            self._confirm_sensor_login(key)
+        elif record.get("cancelled"):
+            self.connections.clear(key)
+        elif record.get("error") == "device_unreachable":
+            self._connection_lost(key)
+        elif record["phase"] == "accepted" and record.get("error") == "resume_required":
+            self._access_error(key, "authentication_failed", None)
+        else:
+            self.connections.clear(key)
+        return record, values
 
     async def inspect_pending(self, key: str, *, on_report: Callable[[], None] | None = None) -> bool:
         """Inspect and report a device, returning false if it was interrupted."""
@@ -1343,7 +1410,7 @@ class Runtime:
             target.update(record["target"])
         current.update(record, target=target)
         if not target.get("recovery", True):
-            self.notifications.pop("access_" + key, None)
+            self.admin_checks.pop(key, None)
             _clear_administrator_alert(self.hass, key)
         self.sync_targets()
         await self._publish_verified_checks([(target, dt_util.utcnow().timestamp())] if verified else [])
@@ -1361,15 +1428,16 @@ class Runtime:
             # Keep the configured device retryable if protected-file removal
             # fails. Only forget live state after its credentials are deleted.
             deferred_error = await delete_credentials(cast(Vault, self.vault), key, self.entry.entry_id)
-            self.connections.clear(key)
+            self._lost_snapshots.discard(key)
+            self._denied_checks.discard(key)
             self.records.pop(key)
             self.engine.states.pop(key, None)
             self._cancel_expiry(key)
             self.readings.pop(key, None)
             self.entities.pop(key, None)
             self.measurement_listeners.pop(key, None)
-            self.notifications.pop(key, None)
-            self.notifications.pop("access_" + key, None)
+            self.sensor_issues.pop(key, None)
+            self.admin_checks.pop(key, None)
             self.sync_targets()
             self.saved.pop(key, None)
             forget_devices(self.hass, self.entry, {key})
@@ -1378,64 +1446,171 @@ class Runtime:
             raise deferred_error
 
     async def notify(self, target: Target, state: DeviceState, recovered: bool) -> None:
-        self._notify_access_status(target["entry_id"], state, recovered)
-
-    def _notify_access_status(self, key: str, state: DeviceState, recovered: bool) -> None:
-        if not recovered and state.status == "unreachable":
-            self.connections.lost(key)
-            return
-        self.connections.clear(key)
-        signature = (state.status, state.reason, state.repairs)
-        if self.notifications.get(key) == signature:
-            return
-        self.notifications[key] = signature
+        key = target["entry_id"]
         if recovered:
-            ir.async_delete_issue(self.hass, DOMAIN, "access_" + key)
+            self.connections.clear(key)
+            self._clear_sensor_issue(key)
             _LOGGER.info("HomePod: connection verified; total repairs %s", state.repairs)
+        else:
+            self._report_access_failure(key, state)
+
+    def _connection_lost(self, key: str) -> None:
+        stream = self.streams.get(key)
+        if stream and stream.connected:
+            # A separate login failure does not invalidate the working subscription.
             return
+        if not self.stopped and key not in self._denied_checks:
+            self.connections.lost(key, self._device_name(key))
+            if key not in self.streams and self.fresh_reading(key) is not None:
+                # Retire the stale snapshot without losing its short retry window.
+                self._lost_snapshots.add(key)
+                self._expiry[key].cancel()
+                self._expire_reading(key)
+
+    def _report_access_failure(self, key: str, state: DeviceState, *, completed: bool = False) -> None:
+        if (
+            completed
+            and state.status in ("publication_pending", "publication_unavailable")
+            and state.reason
+            in (
+                "sensor_reports_not_fresh",
+                "automatic_recovery_disabled",
+            )
+        ):
+            self._clear_authentication_error(key)
+        pending = state.status in ("repair_failed", "publication_pending")
+        if state.status == "unreachable" or (pending and state.reason == "sensor_connection_lost"):
+            if state.reason == "event_stream_unavailable":
+                self._clear_authentication_error(key)
+            self._connection_lost(key)
+        elif pending and state.reason == "authentication_failed":
+            self._access_error(key, "authentication_failed", state.reason)
+        elif not completed or state.status in ("authentication_failed", "blocked"):
+            self._access_error(key, state.status, state.reason)
+        else:
+            self.connections.clear(key)
+
+    def _confirm_sensor_login(self, key: str) -> None:
+        self.connections.clear(key)
+        self._clear_authentication_error(key)
+
+    def _clear_authentication_error(self, key: str) -> None:
+        if self._same_issue("access_" + key, "authentication_failed"):
+            self._clear_sensor_issue(key)
+
+    def _clear_sensor_issue(self, key: str) -> None:
+        self.sensor_issues.pop(key, None)
+        ir.async_delete_issue(self.hass, DOMAIN, "access_" + key)
+
+    def _access_error(self, key: str, status: str, reason: str | None) -> None:
+        self.connections.clear(key)
         translation = {
-            "blocked": "sensor_access",
+            "blocked": {
+                "sensor_inventory_changed": "inventory_changed",
+                "pairing_safety_failed": "pairing_blocked",
+                "repair_safety_check_failed": "pairing_blocked",
+                RecoveryIdentityRejected.block_reason: "pairing_blocked",
+            }.get(reason or "", "sensor_access"),
             "authentication_failed": "authentication_failed",
             "cooldown": "authentication_failed",
             "repair_failed": "repair_failed",
-        }.get(state.status, "publication_failed")
+            "publication_pending": "publication_failed",
+            "publication_unavailable": "publication_failed",
+        }.get(status, "access_failed")
+        name = self._device_name(key)
+        if self.sensor_issues.get(key) == (translation, name):
+            return
+        self.sensor_issues[key] = (translation, name)
+        # Both checks can observe the same pin failure, in either order.
+        if self._same_issue("administrator_" + key, translation):
+            _clear_administrator_alert(self.hass, key)
         create_issue(
             self.hass,
             "access_" + key,
             translation,
             self.entry.entry_id,
             ir.IssueSeverity.ERROR,
-            {"name": self._device_name(key)},
+            {"name": name},
         )
-        _LOGGER.warning("HomePod: recovery status %s (%s)", state.status, state.reason)
+        _LOGGER.warning("HomePod access issue: %s", translation)
+
+    def _same_issue(self, issue_id: str, translation: str) -> bool:
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id)
+        return issue is not None and issue.translation_key == translation
 
     def _device_name(self, key: str) -> str:
+        device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, key), self.entry.entry_id)
+        if device and device.name_by_user:
+            return device.name_by_user
         return str(self.records[key].get("name") or "HomePod")
 
-    async def notify_access(self, target: Target, state: DeviceState, verified: bool) -> None:
-        key = "access_" + target["entry_id"]
-        signature = (state.recovery_status, state.recovery_error)
-        if self.notifications.get(key) == signature:
+    async def _observe_recovery[T](
+        self, operation: Callable[[Target], Awaitable[T]], target: Target, *, administrator: bool = False
+    ) -> T:
+        """Report administrator rejection outside audits and preserve the original safety failure."""
+        key = target["entry_id"]
+        self._denied_checks.discard(key)
+        preservation = bool(target.get("expected_pairings"))
+        try:
+            value = await operation(target)
+        except IncompleteSample:
+            # The sensor authenticated even though a measurement is missing.
+            self._confirm_sensor_login(key)
+            raise
+        except ADMIN_REJECTIONS as error:
+            # The engine still retries an unfinished preservation check. A denied
+            # List Pairings request proves reachability, even if no sample is published.
+            if isinstance(error, ListPairingsPermissionDenied) and not administrator:
+                self._denied_checks.add(key)
+                self._confirm_sensor_login(key)
+            await self.audit.report_failure(target, error)
+            raise
+        # Clearing a preservation checkpoint requires a verified administrator.
+        # An ordinary sensor login cannot resolve an administrator issue.
+        if administrator or (preservation and not target.get("expected_pairings")):
+            await self.audit.confirm_recovery_access(target)
+        return value
+
+    async def notify_access(self, target: Target, result: AuditResult) -> None:
+        self._show_admin_result(target, result)
+
+    def _show_admin_result(self, target: Target, result: AuditResult) -> None:
+        key = target["entry_id"]
+        name = self._device_name(key)
+        previous = self.admin_checks.get(key)
+        if previous == (result, name):
             return
-        self.notifications[key] = signature
-        if verified:
+        self.admin_checks[key] = (result, name)
+        if result is AuditResult.VERIFIED:
             _clear_administrator_alert(self.hass, target["entry_id"])
-        elif state.recovery_status == "rejected":
+        elif result is not AuditResult.UNREACHABLE:
+            recovery = target.get("recovery", True)
+            translation = {
+                AuditResult.IDENTITY_MISMATCH: "sensor_access",
+                AuditResult.UNSAFE_PAIRINGS: "pairing_blocked",
+                AuditResult.REJECTED: "administrator_access" if recovery else "setup_access",
+            }[result]
+            if self._same_issue("access_" + key, translation):
+                _clear_administrator_alert(self.hass, target["entry_id"])
+                return
             create_issue(
                 self.hass,
                 "administrator_" + target["entry_id"],
-                "administrator_access",
+                translation,
                 self.entry.entry_id,
                 ir.IssueSeverity.ERROR,
-                {"name": self._device_name(target["entry_id"])},
+                {"name": name},
             )
-            self.entry.async_start_reauth(self.hass)
+            if result is AuditResult.REJECTED and recovery and (previous is None or previous[0] is not result):
+                self.entry.async_start_reauth(self.hass)
 
     async def stop(self) -> None:
         async with self._stop_lock:
             if self.closed:
                 return
             self.stopped = True
+            if not self._offline_retry:
+                self.connections.cancel_pending()
             self._events_enabled = False
             for key in tuple(self.streams):
                 self._end_stream(key)
@@ -1445,7 +1620,6 @@ class Runtime:
                 await asyncio.gather(self.retry_task, return_exceptions=True)
             await self.stop_preflight()
             self._startup_samples.clear()
-            self.connections.reset()
             self.watchdog.stop()
             if self.cancel_name_retry is not None:
                 self.cancel_name_retry()

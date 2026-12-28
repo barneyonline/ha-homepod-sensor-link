@@ -18,7 +18,14 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .backend import ListPairingsPermissionDenied
-from .engine import AuthenticationFailure, SafetyFailure, RecoveryPaused, recent_attempts, attempt_limit_reached
+from .engine import (
+    IncompleteSample,
+    AuthenticationFailure,
+    SafetyFailure,
+    RecoveryPaused,
+    recent_attempts,
+    attempt_limit_reached,
+)
 
 BOOT = "homepod_sensor_link.boot"
 PREPARATION_PROBE_TIMEOUT = 120
@@ -276,7 +283,9 @@ class Provisioner:
             return record, None
         previous = (
             deepcopy(record)
-            if not resume and record.get("error") in ("device_unreachable", "resume_required", "recovery_pending")
+            if not resume
+            and record.get("error")
+            in ("device_unreachable", "resume_required", "recovery_pending", "onboarding_incomplete")
             else None
         )
         # HA saves config-entry changes asynchronously. Record entry membership
@@ -287,13 +296,17 @@ class Provisioner:
             values = await self.backend.read_ha(target)
         except AuthenticationFailure:
             pass
-        except SafetyFailure:
-            record.update(phase="blocked", error="identity_validation_failed")
+        except SafetyFailure as error:
+            record.update(phase="blocked", error=error.block_reason or "identity_validation_failed")
             return await self._save_inspection(key, record, revision), None
         except JournalSyncError:
             raise
-        except Exception:
-            record["error"] = "device_unreachable"
+        except Exception as error:
+            record["error"] = (
+                "onboarding_incomplete"
+                if isinstance(error, (IncompleteSample, ListPairingsPermissionDenied))
+                else "device_unreachable"
+            )
             if record != previous:
                 return await self._save_inspection(key, record, revision), None
             return record, None
@@ -348,12 +361,18 @@ class Provisioner:
             record.update(phase="verified", error=None)
         except RecoveryPaused:
             record["error"] = "competing_recovery"
-        except SafetyFailure:
-            record.update(phase="blocked", error="pairing_safety_failed")
+        except SafetyFailure as error:
+            record.update(phase="blocked", error=error.block_reason or "pairing_safety_failed")
         except JournalSyncError:
             raise
-        except Exception:
-            record["error"] = "onboarding_incomplete"
+        except Exception as error:
+            # An accepted pairing should now authenticate. Never retry its write
+            # merely because the first dedicated login was rejected.
+            record["error"] = (
+                "resume_required"
+                if record["phase"] == "accepted" and isinstance(error, AuthenticationFailure)
+                else "onboarding_incomplete"
+            )
         else:
             revision = self.vault.inspection_revision(key, revision, target)
             if not await self.vault.checkpoint(key, record, revision=revision):
