@@ -24,7 +24,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 from homeassistant.util.hass_dict import HassKey
 from .migration import migrate_entry
-from .repairs import create_issue
+from .repairs import ConnectionRepairs, create_issue
 from .models import Data
 from .onboarding import discover_devices, refresh_names, verify_relay_matches
 from .backend import HomeKitBackend
@@ -473,6 +473,7 @@ async def _clear_removed_entry_state(hass: HomeAssistant, entry: HomePodConfigEn
     await Store(hass, 1, DOMAIN + ".state", private=True, atomic_writes=True).async_remove()
     ir.async_delete_issue(hass, DOMAIN, "checks_unavailable")
     ir.async_delete_issue(hass, DOMAIN, "engine_conflict")
+    ConnectionRepairs.remove_entry(hass, entry.entry_id)
     ir.async_delete_issue(hass, DOMAIN, "monitoring_stalled")
     ir.async_delete_issue(hass, DOMAIN, "controller_transition")
     persistent_notification.async_dismiss(hass, DOMAIN + "_watchdog_" + entry.entry_id)

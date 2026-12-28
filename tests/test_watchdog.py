@@ -33,7 +33,9 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.now = 0
         self.devices = {"first", "second"}
         self.active = True
-        self.watchdog = HeartbeatWatchdog(self.hass, self.config.entry_id, lambda: self.devices, lambda: self.active)
+        self.watchdog = HeartbeatWatchdog(
+            self.hass, self.config.entry_id, lambda: self.devices, str, lambda: self.active
+        )
         self.watchdog.clock = lambda: self.now
         self.cancel = Mock()
         timer = patch.object(watchdog_module, "async_track_time_interval", return_value=self.cancel)
@@ -65,15 +67,16 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.issue().severity, ir.IssueSeverity.WARNING)
         self.watchdog.completed("first")
         self.assertEqual(self.watchdog.reported, {"second"})
-        self.assertIn("1 HomePod.", self.create.call_args.args[1])
+        self.assertEqual(self.issue().translation_placeholders, {"names": "second"})
+        self.assertIsNotNone(self.issue())
         self.watchdog.check()
-        self.assertEqual(self.create.call_count, 2)
+        self.create.assert_not_called()
         self.watchdog.completed("second")
         self.assertIsNone(self.issue())
         self.dismiss.assert_called_with(self.hass, self.watchdog.notification_id)
         self.assertEqual(self.watchdog.reported, set())
 
-    async def test_multiple_stalls_update_one_notification_and_new_devices_get_grace(self):
+    async def test_multiple_stalls_update_one_repair_and_new_devices_get_grace(self):
         self.now = 600
         self.watchdog.completed("first")
         self.now = 900
@@ -81,8 +84,8 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.now = 1500
         self.watchdog.check()
         self.assertEqual(self.watchdog.reported, self.devices)
-        self.assertEqual(self.create.call_count, 2)
-        self.assertIn("2 HomePods.", self.create.call_args.args[1])
+        self.create.assert_not_called()
+        self.assertIsNotNone(self.issue())
         self.devices = {"new"}
         self.watchdog.check()
         self.assertIsNone(self.issue())
@@ -99,7 +102,7 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.issue())
         self.active = False
         self.watchdog.completed("untracked")
-        self.create.assert_called_once()
+        self.create.assert_not_called()
         self.assertEqual(self.watchdog.progress, {})
         self.assertIsNone(self.issue())
         self.now = 10000
@@ -209,13 +212,15 @@ class RuntimeWatchdogTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {"temperature": 21, "humidity": 45}
 
-        def notification(*args, **kwargs):
+        def publish(*args, **kwargs):
+            create_issue(*args, **kwargs)
             alerted.set()
 
+        create_issue = watchdog_module.create_issue
         self.backend.read_ha.side_effect = read
         with (
             patch.object(watchdog_module, "INTERVAL", timedelta(milliseconds=10)),
-            patch.object(watchdog_module.persistent_notification, "async_create", side_effect=notification),
+            patch.object(watchdog_module, "create_issue", side_effect=publish),
         ):
             self.watchdog.start()
             task = asyncio.create_task(self.runtime.engine.check_all())

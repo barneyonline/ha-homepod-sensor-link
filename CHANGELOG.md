@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug fixes
 
-- None
+- HomePod alerts now appear only in Repairs. Connection losses lasting at least 15 minutes share one warning. Access failures identify the affected HomePod, and rejected recovery credentials still prompt reauthentication.
 
 ### 🔧 Improvements
 

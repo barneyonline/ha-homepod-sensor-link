@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.helpers import issue_registry as ir
+from custom_components.homepod_sensor_link.credentials import DOMAIN
 
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, SafetyFailure, WINDOW
 from custom_components.homepod_sensor_link.sensor import RecoveryStatus
@@ -139,6 +141,40 @@ class InterruptedSetupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.vault.record(self.key)["phase"], "active")
                 self.assertEqual(runtime.engine.states[self.key].status, "healthy")
                 self.backend.restore_missing.assert_not_awaited()
+            finally:
+                await self.hass.config_entries.async_unload(config.entry_id)
+
+    async def test_rejected_dedicated_login_after_acceptance_requires_attention_until_verified(self):
+        _, runtime = await self.make_runtime(phase="prepared")
+        self.addAsyncCleanup(runtime.stop)
+        registry = ir.async_get(self.hass)
+        for _ in range(2):
+            await runtime.inspect_pending(self.key)
+            self.assertEqual(runtime.records[self.key]["phase"], "accepted")
+            self.assertEqual(
+                registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "authentication_failed"
+            )
+        self.backend.restore_missing.assert_awaited_once()
+        self.backend.read_ha.side_effect = None
+        self.backend.read_ha.return_value = {"temperature": 21, "humidity": 45}
+        await runtime.inspect_pending(self.key)
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+        self.backend.restore_missing.assert_awaited_once()
+
+    async def test_pending_probe_does_not_report_missing_pairing_as_rejected_access(self):
+        config = await self.mixed_entry()
+        self.record["phase"] = "prepared"
+        await self.vault.put(self.key, self.record)
+        self.backend.read_ha.side_effect = AuthenticationFailure()
+        with self.native_network_boundary():
+            self.assertTrue(await self.hass.config_entries.async_setup(config.entry_id))
+            try:
+                registry = ir.async_get(self.hass)
+                self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+                peer = config.data["device_keys"][1]
+                self.assertEqual(
+                    registry.async_get_issue(DOMAIN, "access_" + peer).translation_key, "authentication_failed"
+                )
             finally:
                 await self.hass.config_entries.async_unload(config.entry_id)
 

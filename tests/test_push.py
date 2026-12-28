@@ -518,8 +518,21 @@ class PushRuntimeTests(startup.StartupFixture, unittest.IsolatedAsyncioTestCase)
             stream.connected = False
             stream.report(events.StreamSignal.CONNECTION)
             self.assertEqual(state("humidity").state, "unavailable")
+            timer = runtime.connections.pending[self.key]
             stream.connected = True
             stream.report(events.StreamSignal.CONNECTION)
+            self.assertTrue(timer.cancelled())
+            stream.connected = False
+            stream.report(events.StreamSignal.CONNECTION)
+            runtime.engine.states[self.key].reason = "discovery_or_read_failed"
+            stream.connected = True
+            stream.report(events.StreamSignal.CONNECTION)
+            self.assertNotIn(self.key, runtime.connections.pending)
+            self.assertEqual(runtime.engine.states[self.key].reason, "discovery_or_read_failed")
+            runtime.engine.states[self.key].status = "unreachable"
+            runtime._check_completed(self.key)
+            self.assertNotIn(self.key, runtime.connections.pending)
+            self.assertEqual(float(state("humidity").state), 45)
             runtime._expiry[self.key].cancel()
             runtime._expire_reading(self.key)
             self.assertIsNone(runtime.fresh_reading(self.key))

@@ -44,12 +44,26 @@ class AuthenticationFailure(Exception):
     """A fresh session explicitly rejected the controller identity."""
 
 
+class SensorConnectionLost(OSError):
+    """A sensor read lost connectivity while a pairing or publication was pending."""
+
+
+def _pending_failure(error: Exception, fallback: str) -> str:
+    if isinstance(error, AuthenticationFailure):
+        return "authentication_failed"
+    if isinstance(error, SensorConnectionLost):
+        return "sensor_connection_lost"
+    return fallback
+
+
 class IncompleteSample(OSError):
     """Authentication and inventory succeeded but a measurement was invalid."""
 
 
 class SafetyFailure(Exception):
     """An identity, permission, or preservation check failed."""
+
+    block_reason: str | None = None
 
 
 class RecoveryPaused(OSError):
@@ -85,6 +99,9 @@ _READ_ERRORS = frozenset(
 def read_error_type(error: Exception) -> str:
     """Do not copy arbitrary exception names into diagnostics or storage."""
     name = type(error).__name__
+    # Keep new safety subtypes compatible with existing stored read histories.
+    if isinstance(error, SafetyFailure) and name not in _READ_ERRORS:
+        return "SafetyFailure"
     return name if name in _READ_ERRORS else "Exception"
 
 
@@ -120,8 +137,8 @@ class DeviceState:
     recovery_status: str = "not_checked"
     recovery_error: str | None = None
 
-    def block_identity(self) -> None:
-        self.blocked, self.status, self.reason = True, "blocked", "identity_validation_failed"
+    def block(self, error: SafetyFailure, fallback: str = "identity_validation_failed") -> None:
+        self.blocked, self.status, self.reason = True, "blocked", error.block_reason or fallback
 
     def begin_startup(self, now: float) -> None:
         """Keep the original start across HA retries until publication succeeds."""
@@ -387,8 +404,8 @@ class RecoveryEngine:
             if state.auth_since is None:
                 state.auth_since = now
             state.status = "authentication_failed"
-        except SafetyFailure:
-            state.block_identity()
+        except SafetyFailure as error:
+            state.block(error)
             await self.notify(target, state, False)
             return
         except Exception as error:
@@ -434,8 +451,8 @@ class RecoveryEngine:
             if not reuse_report and not pending_repair and verify is not None:
                 try:
                     await verify(target)
-                except SafetyFailure:
-                    state.blocked, state.status, state.reason = True, "blocked", "sensor_inventory_changed"
+                except SafetyFailure as error:
+                    state.block(error, "sensor_inventory_changed")
                     await self.notify(target, state, False)
                     return
                 except Exception:
@@ -485,12 +502,13 @@ class RecoveryEngine:
             await self.save(self.snapshot())
             # Independently verify our dedicated private key before publishing owned sensor reports.
             await self.backend.read_ha(target)
-        except SafetyFailure:
-            state.blocked, state.status, state.reason = True, "blocked", "repair_safety_check_failed"
+        except SafetyFailure as error:
+            state.block(error, "repair_safety_check_failed")
             await self.notify(target, state, False)
             return
-        except Exception:
-            state.status, state.reason = "repair_failed", "recovery_or_publication_failed"
+        except Exception as error:
+            state.status = "repair_failed"
+            state.reason = _pending_failure(error, "recovery_or_publication_failed")
             await self.notify(target, state, False)
             return
         await self._finish_publication(target, state)
@@ -515,12 +533,13 @@ class RecoveryEngine:
             await self.refresh_publication(target)
             if self.verify_publication is not None:
                 await self.verify_publication(target)
-        except SafetyFailure:
-            state.blocked, state.status, state.reason = True, "blocked", "sensor_inventory_changed"
+        except SafetyFailure as error:
+            state.block(error, "sensor_inventory_changed")
             await self.notify(target, state, False)
             return
-        except Exception:
-            state.status, state.reason = "publication_pending", "sensor_publication_failed"
+        except Exception as error:
+            state.status = "publication_pending"
+            state.reason = _pending_failure(error, "sensor_publication_failed")
             await self.notify(target, state, False)
             return
         state.publication_pending = False

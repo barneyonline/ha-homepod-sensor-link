@@ -2,25 +2,38 @@
 
 import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from aiohomekit.exceptions import UnpairedError
 from homeassistant.components import persistent_notification
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.helpers import device_registry as dr
 from homeassistant.core import callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from custom_components import homepod_sensor_link as integration
 from custom_components.homepod_sensor_link import coordinator as runtime_module
+from custom_components.homepod_sensor_link.backend import (
+    RecoveryIdentityRejected,
+    SensorIdentityMismatch,
+    ListPairingsPermissionDenied,
+)
 from custom_components.homepod_sensor_link.engine import (
     COOLDOWN,
     GRACE,
     AuthenticationFailure,
     DeviceState,
+    IncompleteSample,
     SafetyFailure,
 )
+from custom_components.homepod_sensor_link.audit import AuditResult
+from custom_components.homepod_sensor_link.accessory import SensorInventoryChanged
 from custom_components.homepod_sensor_link.credentials import DOMAIN, public_targets
 from custom_components.homepod_sensor_link.vault import Vault
 import test_onboarding_v2 as fixtures
@@ -269,7 +282,7 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_automatic_repair_alerts_and_successful_retry_clears_it_silently(self):
         _, runtime = await self.make_runtime(phase="active")
         engine = runtime.engine
-        failure_id = f"{DOMAIN}_{self.key}"
+        failure_id = "access_" + self.key
         updates = []
 
         @callback
@@ -289,7 +302,10 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
                     await engine.check_all()
                 await self.hass.async_block_till_done()
                 self.assertEqual(engine.states[self.key].status, "repair_failed")
-                self.assertEqual(updates, [(persistent_notification.UpdateType.ADDED, failure_id)])
+                self.assertEqual(updates, [])
+                self.assertEqual(
+                    ir.async_get(self.hass).async_get_issue(DOMAIN, failure_id).translation_key, "repair_failed"
+                )
 
                 self.backend.read_ha.side_effect = [AuthenticationFailure(), {"temperature": 20, "humidity": 40}]
                 clock.return_value += COOLDOWN
@@ -297,43 +313,522 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
                 await self.hass.async_block_till_done()
                 self.assertEqual(engine.states[self.key].status, "healthy")
                 self.assertEqual(engine.states[self.key].repairs, 1)
-                self.assertEqual(
-                    updates,
-                    [
-                        (persistent_notification.UpdateType.ADDED, failure_id),
-                        (persistent_notification.UpdateType.REMOVED, failure_id),
-                    ],
-                )
+                self.assertEqual(updates, [])
+                self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, failure_id))
         finally:
             unsubscribe()
             await runtime.stop()
 
-    async def test_failure_notifications_deduplicate_and_clear_without_a_success_alert(self):
+    async def test_access_repairs_use_friendly_names_and_no_notification(self):
         _, runtime = await self.make_runtime()
+        self.addAsyncCleanup(runtime.stop)
         state = DeviceState(status="blocked", blocked=True, reason="identity_validation_failed")
-        failure_id = f"{DOMAIN}_{self.key}"
-        try:
-            with (
-                patch.object(runtime_module.persistent_notification, "async_create") as create,
-                patch.object(runtime_module.persistent_notification, "async_dismiss") as dismiss,
-            ):
-                await runtime.notify(self.target, state, False)
-                await runtime.notify(self.target, state, False)
-                create.assert_called_once()
-                self.assertEqual(create.call_args.kwargs["title"], "HomePod recovery needs attention")
-                self.assertEqual(create.call_args.kwargs["notification_id"], failure_id)
-                self.assertNotIn(self.target["ha_id"], str(create.call_args))
-                state.status, state.last_repair, state.last_verified, state.repairs = "healthy", 1, 1, 1
-                await runtime.notify(self.target, state, True)
-                create.assert_called_once()
-                dismiss.assert_called_once_with(self.hass, failure_id)
-                state.recovery_status = "unreachable"
-                await runtime.notify_access(self.target, state, False)
-                await runtime.notify_access(self.target, state, False)
-                self.assertEqual(create.call_count, 2)
-                state.recovery_status = "verified"
-                await runtime.notify_access(self.target, state, True)
-                self.assertEqual(dismiss.call_count, 2)
-                dismiss.assert_called_with(self.hass, f"{DOMAIN}_access_{self.key}")
-        finally:
+        registry = ir.async_get(self.hass)
+        with (
+            patch.object(persistent_notification, "async_create") as create,
+            patch.object(runtime_module, "create_issue", wraps=runtime_module.create_issue) as repair,
+        ):
+            await runtime.notify(self.target, state, False)
+            await runtime.notify(self.target, state, False)
+            repair.assert_called_once()
+            issue = registry.async_get_issue(DOMAIN, "access_" + self.key)
+            self.assertEqual(issue.translation_placeholders, {"name": "Disposable HomePod"})
+            state.status = "healthy"
+            await runtime.notify(self.target, state, True)
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+            state.recovery_status = "unreachable"
+            await runtime.notify_access(self.target, AuditResult.UNREACHABLE)
+            await runtime.notify_access(self.target, AuditResult.UNREACHABLE)
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+            create.assert_not_called()
+
+    async def test_outages_have_independent_grace_and_share_one_warning(self):
+        config, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        config._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        registry = ir.async_get(self.hass)
+
+        def warning():
+            return registry.async_get_issue(DOMAIN, "connection_lost")
+
+        peer = {"entry_id": "peer"}
+        runtime.records["peer"] = {"name": "Second HomePod"}
+        state = runtime.engine.states[self.key]
+        state.status = "unreachable"
+        with patch.object(self.hass.loop, "call_later") as schedule:
+            probe_context = ContextVar("probe_context")
+            with probe_context.set("synthetic probe"):
+                runtime._check_completed(self.key)
+            await runtime.notify(self.target, state, False)
+            schedule.assert_called_once()
+            self.assertNotIn(probe_context, schedule.call_args.kwargs["context"])
+            first = schedule.call_args.args
+            self.assertEqual(first[0], 900)
+            await runtime.notify(peer, state, False)
+            second = schedule.call_args.args
+        self.assertIsNone(warning())
+        first[1](*first[2:])
+        self.assertEqual(warning().severity, ir.IssueSeverity.WARNING)
+        self.assertEqual(warning().translation_key, "connection_lost")
+        self.assertEqual(warning().translation_placeholders["names"], "Disposable HomePod")
+        second[1](*second[2:])
+        self.assertEqual(warning().translation_key, "connections_lost")
+        self.assertEqual(
+            warning().translation_placeholders, {"names": "Disposable HomePod, Second HomePod", "count": "2"}
+        )
+        await runtime.notify(peer, DeviceState(status="healthy"), True)
+        self.assertEqual(warning().translation_placeholders["names"], "Disposable HomePod")
+        state.status = "authentication_failed"
+        runtime._check_completed(self.key)
+        self.assertIsNone(warning())
+        issue = registry.async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "authentication_failed")
+        self.assertEqual(issue.severity, ir.IssueSeverity.ERROR)
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_transient_outage_and_shutdown_cancel_pending_warnings(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.backend.read_ha.side_effect = OSError()
+        runtime.engine.states[self.key].last_verified = runtime.engine.clock()
+        await runtime.engine.check_all()
+        timer = runtime.connections.pending[self.key]
+        await runtime.notify(self.target, DeviceState(status="healthy"), True)
+        self.assertTrue(timer.cancelled())
+        await runtime.engine.check_all()
+        timer = runtime.connections.pending[self.key]
+        await runtime.stop()
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "connection_lost"))
+
+    async def expire_outage(self, runtime):
+        with patch.object(self.hass.loop, "call_later") as schedule:
+            await runtime.notify(self.target, DeviceState(status="unreachable"), False)
+        delay, callback, *args = schedule.call_args.args
+        self.assertEqual(delay, 900)
+        callback(*args)
+
+    async def test_offline_warning_survives_unload_and_clears_on_pause(self):
+        config, runtime = await self.make_runtime(phase="active")
+        config._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        registry = ir.async_get(self.hass)
+        devices = dr.async_get(self.hass)
+        device = devices.async_get_or_create(
+            config_entry_id=config.entry_id, identifiers={(DOMAIN, self.key)}, name="Test"
+        )
+        devices.async_update_device(device.id, name_by_user="Example Speaker")
+        await self.expire_outage(runtime)
+        await runtime.stop()
+        issue = registry.async_get_issue(DOMAIN, "connection_lost")
+        self.assertEqual(issue.translation_placeholders["names"], "Example Speaker")
+        replacement = runtime_module.Runtime(
+            self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault
+        )
+        replacement.backend = self.backend
+        await replacement.initialize()
+        self.addAsyncCleanup(replacement.stop)
+        await replacement.cancel_device(self.key)
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "connection_lost"))
+
+    async def test_unloaded_entry_ignores_expired_grace(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        await self.expire_outage(runtime)
+        self.assertFalse(runtime.connections.pending)
+        self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "connection_lost"))
+
+    async def test_failure_while_stop_drains_engine_cannot_rearm_alerts(self):
+        _, runtime = await self.make_runtime(phase="active")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def read(_target):
+            entered.set()
+            await release.wait()
+            raise OSError()
+
+        self.backend.read_ha.side_effect = read
+        check = asyncio.create_task(runtime.engine.check_all())
+        await asyncio.wait_for(entered.wait(), 2)
+        stop = asyncio.create_task(runtime.stop())
+        await asyncio.sleep(0)
+        self.assertTrue(runtime.stopped)
+        release.set()
+        await asyncio.gather(stop, check)
+        self.assertFalse(runtime.connections.pending)
+
+    async def test_pending_incomplete_sample_ends_outage_without_accepting_measurements(self):
+        _, runtime = await self.make_runtime(phase="accepted")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = OSError()
+        await runtime.update()
+        timer = runtime.connections.pending[self.key]
+        self.backend.read_ha.side_effect = IncompleteSample()
+        await runtime.update()
+        self.assertTrue(timer.cancelled())
+        self.assertEqual(runtime.records[self.key]["phase"], "accepted")
+        self.assertEqual(runtime.records[self.key]["error"], "onboarding_incomplete")
+        self.assertNotIn(self.key, runtime.readings)
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_pending_identity_block_replaces_connection_timer(self):
+        _, runtime = await self.make_runtime(phase="accepted")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = OSError()
+        await runtime.update()
+        timer = runtime.connections.pending[self.key]
+        self.backend.read_ha.side_effect = SafetyFailure()
+        await runtime.update()
+        self.assertTrue(timer.cancelled())
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "sensor_access")
+        self.assertEqual(issue.severity, ir.IssueSeverity.ERROR)
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_rejected_automatic_recovery_prompts_reauth_and_keeps_safety_block(self):
+        config, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        engine = runtime.engine
+        state = engine.states[self.key]
+        state.recovery_status = "verified"
+        state.recovery_last_checked = engine.started
+        self.backend.restore_missing.side_effect = RecoveryIdentityRejected()
+        with patch.object(engine, "clock") as clock, patch.object(ConfigEntry, "async_start_reauth") as start:
+            for elapsed in (0, GRACE / 2, GRACE, GRACE * 2):
+                clock.return_value = engine.started + elapsed
+                await engine.check_all()
+            start.assert_called_once_with(self.hass)
+        self.assertTrue(state.blocked)
+        self.assertEqual(state.recovery_status, "rejected")
+        self.backend.restore_missing.assert_awaited_once()
+        registry = ir.async_get(self.hass)
+        self.assertEqual(
+            registry.async_get_issue(DOMAIN, "administrator_" + self.key).translation_key, "administrator_access"
+        )
+        self.assertEqual(registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "pairing_blocked")
+        await runtime.audit.accept_verified([(self.target, state.recovery_last_checked + 1)])
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        self.assertTrue(state.blocked)
+
+        # An offline audit cannot turn the old safety block into a fresh rejection.
+        self.backend.inspect_recovery.side_effect = OSError()
+        await runtime.audit.check(force=True)
+        self.assertEqual(state.recovery_status, "unreachable")
+        await runtime.stop()
+        replacement = runtime_module.Runtime(
+            self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault
+        )
+        self.addAsyncCleanup(replacement.stop)
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await replacement.initialize()
+            start.assert_not_called()
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        self.assertTrue(replacement.is_blocked(self.key))
+
+    async def test_admin_audit_sensor_identity_mismatch_does_not_request_reauth(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.inspect_recovery.side_effect = SensorIdentityMismatch()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.audit.check(force=True)
+            start.assert_not_called()
+        registry = ir.async_get(self.hass)
+        self.assertEqual(registry.async_get_issue(DOMAIN, "administrator_" + self.key).translation_key, "sensor_access")
+        self.backend.inspect_recovery.side_effect = None
+        self.backend.inspect_recovery.return_value = {}
+        await runtime.audit.check(force=True)
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+
+    async def test_pending_resume_rejected_administrator_still_blocks_pairing(self):
+        _, runtime = await self.make_runtime(phase="accepted")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.pairing_present.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.resume_device(self.key)
+            start.assert_called_once_with(self.hass)
+        self.assertTrue(runtime.is_blocked(self.key))
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_blocked_resume_restores_reauth_only_until_verified(self):
+        config, runtime = await self.make_runtime(phase="accepted")
+        self.backend.pairing_present.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth"):
+            await runtime.resume_device(self.key)
+        await runtime.stop()
+        registry = ir.async_get(self.hass)
+        issue_id = "administrator_" + self.key
+        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        for rejected in (True, False):
+            runtime = runtime_module.Runtime(
+                self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault
+            )
+            runtime.backend = self.backend
+            with patch.object(ConfigEntry, "async_start_reauth") as start:
+                await runtime.initialize()
+                self.assertEqual(start.call_count, int(rejected))
+            self.assertTrue(runtime.is_blocked(self.key))
+            self.assertEqual(registry.async_get_issue(DOMAIN, issue_id) is not None, rejected)
+            if rejected:
+                state = runtime.engine.states[self.key]
+                await runtime.audit.accept_verified([(self.target, state.recovery_last_checked + 1)])
             await runtime.stop()
+
+    async def test_paused_device_does_not_restart_reauth(self):
+        config, runtime = await self.make_runtime(phase="accepted")
+        self.backend.pairing_present.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.resume_device(self.key)
+            await runtime.cancel_device(self.key)
+            await runtime.stop()
+            replacement = runtime_module.Runtime(
+                self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault
+            )
+            self.addAsyncCleanup(replacement.stop)
+            await replacement.initialize()
+            start.assert_called_once_with(self.hass)
+        self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "administrator_" + self.key))
+
+    async def test_cancelled_preservation_keeps_rejection_before_shutdown(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].recovery_status = "verified"
+
+        async def cancelled_read(target):
+            runtime_module.session_rejected.get()(RecoveryIdentityRejected())
+            raise asyncio.CancelledError
+
+        self.backend.read_ha.side_effect = cancelled_read
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            with self.assertRaises(asyncio.CancelledError):
+                await runtime.preflight()
+            start.assert_called_once_with(self.hass)
+        self.assertIsNotNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "administrator_" + self.key))
+        saved = (await self.vault.load_states())[self.key]
+        self.assertEqual(saved["reason"], "recovery_identity_rejected")
+        self.assertEqual(saved["recovery_status"], "rejected")
+
+    async def test_rejected_administrator_during_preflight_blocks_and_starts_reauth(self):
+        config, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.preflight()
+            start.assert_called_once_with(self.hass)
+        self.assertTrue(runtime.is_blocked(self.key))
+        self.assertEqual(runtime.engine.states[self.key].reason, "recovery_identity_rejected")
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "pairing_blocked")
+        self.backend.restore_missing.assert_not_awaited()
+
+        await runtime.stop()
+        registry = ir.async_get(self.hass)
+        ir.async_delete_issue(self.hass, DOMAIN, "administrator_" + self.key)
+        replacement = runtime_module.Runtime(
+            self.hass, config, [self.target], SimpleNamespace(async_stop=AsyncMock()), None, self.vault
+        )
+        self.addAsyncCleanup(replacement.stop)
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await replacement.initialize()
+            start.assert_called_once_with(self.hass)
+        self.assertIsNotNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        self.assertTrue(replacement.is_blocked(self.key))
+
+    async def test_malformed_pairing_list_does_not_request_new_credentials(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.inspect_recovery.side_effect = SafetyFailure("invalid_pairing_list")
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.audit.check(force=True)
+            start.assert_not_called()
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "administrator_" + self.key)
+        self.assertEqual(issue.translation_key, "pairing_blocked")
+
+    async def test_permission_denial_is_attributed_only_to_administrator_operations(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.target["expected_pairings"] = [{}]
+        self.backend.read_ha.side_effect = UnpairedError("synthetic sensor failure")
+        self.backend.restore_missing.side_effect = ListPairingsPermissionDenied("synthetic denial")
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            with self.assertRaises(UnpairedError):
+                await runtime.read_target(self.target)
+            start.assert_not_called()
+            with self.assertRaises(ListPairingsPermissionDenied):
+                await runtime.engine.backend.restore_missing(self.target)
+            start.assert_called_once_with(self.hass)
+        await runtime.notify(self.target, DeviceState(status="unreachable", reason="event_stream_unavailable"), False)
+        self.assertIn(self.key, runtime.connections.pending)
+
+    async def test_unknown_audit_exception_is_sanitised(self):
+        class PrivateFailure(Exception):
+            pass
+
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.inspect_recovery.side_effect = PrivateFailure("private message")
+        result = await runtime.audit.check(force=True)
+        self.assertEqual(result[0]["error_type"], "Exception")
+        self.assertEqual(runtime.public_snapshot()[0]["recovery_error"], "Exception")
+        self.assertEqual((await self.vault.load_states())[self.key]["recovery_error"], "Exception")
+
+    async def test_verified_login_clears_authentication_error_when_publication_is_unavailable(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        registry = ir.async_get(self.hass)
+        await runtime.engine.check_all()
+        self.assertEqual(
+            registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "authentication_failed"
+        )
+        self.backend.read_ha.side_effect = None
+        self.backend.read_ha.return_value = {"temperature": 23, "humidity": 50}
+        await runtime.engine.check_all()
+        self.assertEqual(runtime.engine.states[self.key].status, "publication_unavailable")
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+
+    async def test_same_identity_failure_from_both_checks_has_one_repair(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        registry = ir.async_get(self.hass)
+        self.backend.read_ha.side_effect = SensorIdentityMismatch()
+        self.backend.inspect_recovery.side_effect = SensorIdentityMismatch()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.audit.check(force=True)
+            await runtime.engine.check_all()
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+            self.backend.inspect_recovery.side_effect = OSError()
+            await runtime.audit.check(force=True)
+            self.backend.inspect_recovery.side_effect = SensorIdentityMismatch()
+            await runtime.audit.check(force=True)
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+            self.assertEqual(registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "sensor_access")
+            start.assert_not_called()
+
+    async def test_inventory_change_is_not_an_identity_failure(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.read_ha.side_effect = SensorInventoryChanged()
+        await runtime.engine.check_all()
+        self.assertTrue(runtime.is_blocked(self.key))
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "inventory_changed")
+
+    async def test_permission_denial_during_preservation_does_not_start_outage(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        await runtime.preflight()
+        registry = ir.async_get(self.hass)
+        self.assertIsNotNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+        state = runtime.engine.states[self.key]
+        state.auth_failures, state.auth_since = 2, runtime.engine.started - GRACE
+        runtime.records[self.key]["target"]["expected_pairings"] = [{}]
+        self.backend.read_ha.side_effect = ListPairingsPermissionDenied("synthetic denial")
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.preflight()
+            self.assertEqual((state.auth_failures, state.auth_since), (0, None))
+            self.assertEqual(state.status, "publication_unavailable")
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+            self.assertIsNotNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+            self.assertIn("expected_pairings", runtime.records[self.key]["target"])
+            runtime.records[self.key]["name"] = "Renamed speaker"
+            await runtime.engine.check_all()
+            admin = registry.async_get_issue(DOMAIN, "administrator_" + self.key)
+            self.assertEqual(admin.translation_placeholders["name"], "Renamed speaker")
+            start.assert_called_once_with(self.hass)
+        self.assertFalse(runtime.connections.pending)
+        self.backend.read_ha.side_effect = OSError()
+        await runtime.engine.check_all()
+        self.assertIn(self.key, runtime.connections.pending)
+
+    async def test_only_verified_preservation_clears_the_administrator_rejection(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.inspect_recovery.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth"):
+            await runtime.audit.check(force=True)
+        self.backend.inspect_recovery.side_effect = OSError()
+        await runtime.audit.check(force=True)
+        target = runtime.records[self.key]["target"]
+        registry = ir.async_get(self.hass)
+        self.backend.read_ha.side_effect = None
+        self.backend.read_ha.return_value = {"temperature": 23, "humidity": 50}
+        await runtime.read_target(target)
+        self.assertIsNotNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+
+        async def preserve(current):
+            current.pop("expected_pairings")
+            return {"temperature": 23, "humidity": 50}
+
+        target["expected_pairings"] = [{}]
+        self.backend.read_ha.side_effect = preserve
+        await runtime.read_target(target)
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        self.assertEqual(runtime.engine.states[self.key].recovery_status, "verified")
+
+    async def test_setup_only_administrator_rejection_does_not_start_ineligible_reauth(self):
+        _, runtime = await self.make_runtime(recovery=False, phase="accepted")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.pairing_present.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth") as start:
+            await runtime.resume_device(self.key)
+            start.assert_not_called()
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, "administrator_" + self.key)
+        self.assertEqual(issue.translation_key, "setup_access")
+        self.assertTrue(runtime.is_blocked(self.key))
+
+    async def test_old_stream_reason_cannot_clear_an_unresolved_authentication_error(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        runtime.engine.states[self.key].reason = "event_stream_unavailable"
+        registry = ir.async_get(self.hass)
+        await runtime.engine.check_all()
+        issue = registry.async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "authentication_failed")
+        await runtime.engine.check_all()
+        self.assertIs(registry.async_get_issue(DOMAIN, "access_" + self.key), issue)
+
+    async def test_rejected_login_after_pairing_keeps_the_publication_checkpoint(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        engine = runtime.engine
+        state = engine.states[self.key]
+        registry = ir.async_get(self.hass)
+        with patch.object(engine, "clock") as clock:
+            for elapsed in (0, GRACE / 2, GRACE):
+                clock.return_value = engine.started + elapsed
+                await engine.check_all()
+            self.assertEqual(state.status, "repair_failed")
+            self.assertTrue(state.pending_pairing_added)
+            self.assertEqual(
+                registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "authentication_failed"
+            )
+            self.backend.read_ha.side_effect = None
+            self.backend.read_ha.return_value = {"temperature": 23, "humidity": 50}
+            clock.return_value += GRACE
+            with patch.object(engine, "refresh_publication", AsyncMock(side_effect=AuthenticationFailure())):
+                await engine.check_all()
+            self.assertEqual(state.status, "publication_pending")
+            self.assertTrue(state.pending_pairing_added)
+            self.assertEqual(
+                registry.async_get_issue(DOMAIN, "access_" + self.key).translation_key, "authentication_failed"
+            )
+            self.backend.restore_missing.assert_awaited_once()
+
+    async def test_pending_sensor_read_timeouts_keep_one_outage_and_pairing_checkpoint(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        engine = runtime.engine
+        state = engine.states[self.key]
+        sample = {"temperature": 23, "humidity": 50}
+        self.backend.read_ha.side_effect = [AuthenticationFailure()] * 3 + [TimeoutError(), sample, OSError()]
+        with patch.object(engine, "clock") as clock:
+            for elapsed in (0, GRACE / 2, GRACE):
+                clock.return_value = engine.started + elapsed
+                await engine.check_all()
+            timer = runtime.connections.pending[self.key]
+            self.assertEqual(state.status, "repair_failed")
+            clock.return_value += GRACE
+            await engine.check_all()
+            self.assertIs(runtime.connections.pending[self.key], timer)
+            self.assertIsNone(runtime.fresh_reading(self.key))
+            self.assertTrue(state.pending_pairing_added)
+            self.assertTrue(state.publication_pending)
+            self.backend.restore_missing.assert_awaited_once()

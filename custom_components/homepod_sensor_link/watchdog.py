@@ -1,4 +1,4 @@
-"""Independent, notification-only supervision of completed device checks."""
+"""Independent, read-only supervision of completed device checks."""
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -24,9 +24,11 @@ class HeartbeatWatchdog:
         hass: HomeAssistant,
         entry_id: str,
         devices: Callable[[], set[str]],
+        device_name: Callable[[str], str],
         active: Callable[[], bool],
     ) -> None:
         self.hass, self.entry_id = hass, entry_id
+        self.device_name = device_name
         self.devices, self.active = devices, active
         # Wall-clock adjustments and persisted timestamps cannot defeat grace
         # or freshness checks. Every load/resume gets a fresh monotonic baseline.
@@ -71,16 +73,10 @@ class HeartbeatWatchdog:
 
     @callback
     def _publish_alert(self) -> None:
-        count = len(self.reported)
-        if count:
-            create_issue(self.hass, ISSUE_ID, ISSUE_ID, self.entry_id, ir.IssueSeverity.WARNING)
-            device_label = "HomePod" if count == 1 else "HomePods"
-            persistent_notification.async_create(
-                self.hass,
-                f"Sensor checks have not completed for at least 15 minutes for {count} {device_label}. "
-                "Review the Sensor access diagnostics and Repairs. No pairing changes were made by this alert.",
-                title="HomePod Sensor Link monitoring has stalled",
-                notification_id=self.notification_id,
+        if self.reported:
+            names = sorted(self.device_name(key) for key in self.reported)
+            create_issue(
+                self.hass, ISSUE_ID, ISSUE_ID, self.entry_id, ir.IssueSeverity.WARNING, {"names": ", ".join(names)}
             )
         else:
             self.clear_alert()

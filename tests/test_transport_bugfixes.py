@@ -11,7 +11,7 @@ from aiohomekit.controller.ip.connection import SecureHomeKitConnection
 from aiohomekit.controller.ip.pairing import IpPairing, TLV
 from aiohomekit.uuid import normalize_uuid
 
-from custom_components.homepod_sensor_link.audit import RecoveryAudit
+from custom_components.homepod_sensor_link.audit import AuditResult, RecoveryAudit
 from custom_components.homepod_sensor_link.backend import HomeKitBackend
 from custom_components.homepod_sensor_link.engine import RecoveryEngine, SafetyFailure
 from test_recovery import fixture
@@ -37,7 +37,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         ):
             await audit.check()
             self.assertEqual((state.recovery_status, state.recovery_error), ("rejected", "UnpairedError"))
-            notify.assert_awaited_once_with(self.target, state, False)
+            notify.assert_awaited_once_with(self.target, AuditResult.REJECTED)
             with patch.object(IpPairing, "shutdown", AsyncMock(side_effect=OSError())):
                 await audit.check(force=True)
             self.assertEqual((state.recovery_status, state.recovery_error), ("unreachable", "OSError"))

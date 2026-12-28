@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 
 from custom_components.homepod_sensor_link.credentials import DOMAIN, administrator_pin, inventory_pins
 from custom_components.homepod_sensor_link.engine import SafetyFailure
+from custom_components.homepod_sensor_link.backend import RecoveryIdentityRejected
 from custom_components.homepod_sensor_link.provisioning import boot_id, make_owned, prepare
 from custom_components.homepod_sensor_link.vault import Vault
 import test_quality_lifecycle as fixtures
@@ -436,6 +437,21 @@ class CredentialChecks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.submit(flow), "verification_failed")
             self.assertEqual(self.vault.record(self.key), blocked)
             backend.inspect_recovery.assert_not_awaited()
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_reauth_can_resolve_admin_rejection_without_lifting_pairing_block(self):
+        config, runtime = await self.make_runtime(phase="accepted")
+        self.addAsyncCleanup(runtime.stop)
+        self.backend.pairing_present.side_effect = RecoveryIdentityRejected()
+        with patch.object(ConfigEntry, "async_start_reauth"):
+            await runtime.resume_device(self.key)
+        registry = ir.async_get(self.hass)
+        self.assertIsNotNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        async with self.flow_environment():
+            self.assertEqual(await self.reauthenticate(config), "reauth_successful")
+        self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+        self.assertIsNotNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+        self.assertTrue(runtime.is_blocked(self.key))
         self.backend.restore_missing.assert_not_awaited()
 
     async def test_verified_reauthentication_clears_rejection_before_next_audit(self):

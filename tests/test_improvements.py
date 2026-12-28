@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 
 from custom_components.homepod_sensor_link.audit import RecoveryAudit
+from custom_components.homepod_sensor_link.backend import SensorIdentityMismatch
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, RecoveryEngine, SafetyFailure
 
 
@@ -42,6 +43,12 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.backend.read_ha.side_effect = [AuthenticationFailure()] * 3 + [None]
         await self.poll(0, 300, 600)
         self.backend.read_ha.side_effect = None
+
+    async def test_publication_preserves_specific_identity_failure(self):
+        self.reload.side_effect = SensorIdentityMismatch()
+        await self.missing_pairing()
+        self.assertEqual(self.engine.states["test"].reason, "identity_validation_failed")
+        self.assertTrue(self.engine.states["test"].blocked)
 
     async def test_reload_failure_remains_pending_then_retries_without_pairing_write(self):
         self.reload.side_effect = [OSError(), None]
