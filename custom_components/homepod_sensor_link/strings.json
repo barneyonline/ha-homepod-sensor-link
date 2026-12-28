@@ -265,12 +265,12 @@
   },
   "issues": {
     "sensor_access": {
-      "title": "HomePod sensor access needs attention",
-      "description": "A monitored HomePod could not verify sensor access. Check the Sensor access diagnostic and Reconfigure this integration. Identity or permission mismatches require investigation; Resume does not replace a pinned identity. Network failures never authorise pairing changes."
+      "title": "{name} — Sensor access blocked",
+      "description": "Check the Sensor access diagnostic for changes to identity, permissions or sensors. Verify the device before using Reconfigure."
     },
     "administrator_access": {
-      "title": "HomePod recovery administrator access needs attention",
-      "description": "A recovery-enabled HomePod could not verify its pinned administrator credential. Sensor access may still work. Use Reconfigure to review the device and re-import the same authorised identity if needed. A read-only audit retries in one hour; this audit changes no pairings."
+      "title": "{name} — Recovery credentials rejected",
+      "description": "Reauthenticate with the same authorised administrator identity. Sensor readings may still work."
     },
     "checks_unavailable": {
       "title": "HomePod monitoring could not complete",
@@ -281,12 +281,32 @@
       "description": "Use only one recovery engine. Stop or disable the conflicting helper through its own supported process, then retry HomePod Sensor Link setup. Old credentials and state are never migrated or removed by this integration."
     },
     "monitoring_stalled": {
-      "title": "HomePod Sensor Link monitoring has stalled",
-      "description": "One or more HomePods have no completed sensor check in at least 15 minutes. Review the Sensor access diagnostics and reload the integration if monitoring remains stalled. This alert makes no pairing changes and clears when checks resume. Intentional pauses and devices awaiting credentials are excluded."
+      "title": "HomePod sensor checks have stalled",
+      "description": "At least one check has not completed for 15 minutes. Review the Sensor access diagnostics and reload the integration if checks remain stalled."
     },
     "controller_transition": {
       "title": "Previously adopted HomePods need separate connections",
       "description": "Native HomeKit entry access has been discontinued. Previously adopted devices are paused; their native entries, pairings and history are unchanged. Open Reconfigure → Create separate connections for previously adopted devices. Select devices, confirm new separate sensor connections, and import an independently obtained authorised export. Automatic recovery starts disabled. Existing dedicated HomePod Sensor Link connections keep working. Remove any unwanted paused device through Manage existing devices."
+    },
+    "connection_lost": {
+      "title": "{names} — Connection lost",
+      "description": "The HomePod has been unreachable for 15 minutes. Check its power and network connection. Sensor checks will retry automatically."
+    },
+    "connections_lost": {
+      "title": "{count} HomePods are unreachable",
+      "description": "These HomePods have been unreachable for at least 15 minutes: {names}. Check their power and network connection. Sensor checks will retry automatically."
+    },
+    "authentication_failed": {
+      "title": "{name} — Authentication failed",
+      "description": "Check the Sensor access diagnostic. If access does not recover, use Reconfigure to review the saved credentials."
+    },
+    "repair_failed": {
+      "title": "{name} — Sensor recovery failed",
+      "description": "Check the Sensor access diagnostic and use Reconfigure to review recovery access."
+    },
+    "publication_failed": {
+      "title": "{name} — Sensor readings unavailable",
+      "description": "Check that both temperature and humidity entities are enabled and reporting fresh readings."
     }
   }
 }

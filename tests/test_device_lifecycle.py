@@ -253,7 +253,7 @@ class DeviceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get(sensor.entity_id).attributes["recovery_access_status"], "unreachable")
         registry = ir.async_get(self.hass)
         issue = "administrator_" + self.key
-        self.assertIsNotNone(registry.async_get_issue(DOMAIN, issue))
+        self.assertIsNone(registry.async_get_issue(DOMAIN, issue))
         with patch.object(persistent_notification, "async_dismiss") as dismiss:
             await runtime.set_recovery(self.key, False)
             dismiss.assert_called_once_with(self.hass, DOMAIN + "_access_" + self.key)

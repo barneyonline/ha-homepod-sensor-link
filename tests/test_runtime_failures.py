@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.components import persistent_notification
 from homeassistant.core import callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
@@ -269,7 +270,7 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_automatic_repair_alerts_and_successful_retry_clears_it_silently(self):
         _, runtime = await self.make_runtime(phase="active")
         engine = runtime.engine
-        failure_id = f"{DOMAIN}_{self.key}"
+        failure_id = "access_" + self.key
         updates = []
 
         @callback
@@ -289,7 +290,10 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
                     await engine.check_all()
                 await self.hass.async_block_till_done()
                 self.assertEqual(engine.states[self.key].status, "repair_failed")
-                self.assertEqual(updates, [(persistent_notification.UpdateType.ADDED, failure_id)])
+                self.assertEqual(updates, [])
+                self.assertEqual(
+                    ir.async_get(self.hass).async_get_issue(DOMAIN, failure_id).translation_key, "repair_failed"
+                )
 
                 self.backend.read_ha.side_effect = [AuthenticationFailure(), {"temperature": 20, "humidity": 40}]
                 clock.return_value += COOLDOWN
@@ -297,43 +301,85 @@ class RuntimeFailureTests(unittest.IsolatedAsyncioTestCase):
                 await self.hass.async_block_till_done()
                 self.assertEqual(engine.states[self.key].status, "healthy")
                 self.assertEqual(engine.states[self.key].repairs, 1)
-                self.assertEqual(
-                    updates,
-                    [
-                        (persistent_notification.UpdateType.ADDED, failure_id),
-                        (persistent_notification.UpdateType.REMOVED, failure_id),
-                    ],
-                )
+                self.assertEqual(updates, [])
+                self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, failure_id))
         finally:
             unsubscribe()
             await runtime.stop()
 
-    async def test_failure_notifications_deduplicate_and_clear_without_a_success_alert(self):
+    async def test_access_repairs_use_friendly_names_and_no_notification(self):
         _, runtime = await self.make_runtime()
+        self.addAsyncCleanup(runtime.stop)
         state = DeviceState(status="blocked", blocked=True, reason="identity_validation_failed")
-        failure_id = f"{DOMAIN}_{self.key}"
-        try:
-            with (
-                patch.object(runtime_module.persistent_notification, "async_create") as create,
-                patch.object(runtime_module.persistent_notification, "async_dismiss") as dismiss,
-            ):
-                await runtime.notify(self.target, state, False)
-                await runtime.notify(self.target, state, False)
-                create.assert_called_once()
-                self.assertEqual(create.call_args.kwargs["title"], "HomePod recovery needs attention")
-                self.assertEqual(create.call_args.kwargs["notification_id"], failure_id)
-                self.assertNotIn(self.target["ha_id"], str(create.call_args))
-                state.status, state.last_repair, state.last_verified, state.repairs = "healthy", 1, 1, 1
-                await runtime.notify(self.target, state, True)
-                create.assert_called_once()
-                dismiss.assert_called_once_with(self.hass, failure_id)
-                state.recovery_status = "unreachable"
-                await runtime.notify_access(self.target, state, False)
-                await runtime.notify_access(self.target, state, False)
-                self.assertEqual(create.call_count, 2)
-                state.recovery_status = "verified"
-                await runtime.notify_access(self.target, state, True)
-                self.assertEqual(dismiss.call_count, 2)
-                dismiss.assert_called_with(self.hass, f"{DOMAIN}_access_{self.key}")
-        finally:
-            await runtime.stop()
+        registry = ir.async_get(self.hass)
+        with (
+            patch.object(persistent_notification, "async_create") as create,
+            patch.object(runtime_module, "create_issue", wraps=runtime_module.create_issue) as repair,
+        ):
+            await runtime.notify(self.target, state, False)
+            await runtime.notify(self.target, state, False)
+            repair.assert_called_once()
+            issue = registry.async_get_issue(DOMAIN, "access_" + self.key)
+            self.assertEqual(issue.translation_placeholders, {"name": "Disposable HomePod"})
+            state.status = "healthy"
+            await runtime.notify(self.target, state, True)
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "access_" + self.key))
+            state.recovery_status = "unreachable"
+            await runtime.notify_access(self.target, state, False)
+            await runtime.notify_access(self.target, state, False)
+            self.assertIsNone(registry.async_get_issue(DOMAIN, "administrator_" + self.key))
+            create.assert_not_called()
+
+    async def test_outages_have_independent_grace_and_share_one_warning(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.addAsyncCleanup(runtime.stop)
+        registry = ir.async_get(self.hass)
+
+        def warning():
+            return registry.async_get_issue(DOMAIN, "connection_lost")
+
+        peer = {"entry_id": "peer"}
+        runtime.records["peer"] = {"name": "Second HomePod"}
+        state = runtime.engine.states[self.key]
+        state.status = "unreachable"
+        with patch.object(self.hass.loop, "call_later") as schedule:
+            runtime._check_completed(self.key)
+            await runtime.notify(self.target, state, False)
+            schedule.assert_called_once()
+            first = schedule.call_args.args
+            self.assertEqual(first[0], 900)
+            await runtime.notify(peer, state, False)
+            second = schedule.call_args.args
+        self.assertIsNone(warning())
+        first[1](first[2])
+        self.assertEqual(warning().severity, ir.IssueSeverity.WARNING)
+        self.assertEqual(warning().translation_key, "connection_lost")
+        self.assertEqual(warning().translation_placeholders["names"], "Disposable HomePod")
+        second[1](second[2])
+        self.assertEqual(warning().translation_key, "connections_lost")
+        self.assertEqual(
+            warning().translation_placeholders, {"names": "Disposable HomePod, Second HomePod", "count": "2"}
+        )
+        await runtime.notify(peer, DeviceState(status="healthy"), True)
+        self.assertEqual(warning().translation_placeholders["names"], "Disposable HomePod")
+        state.status = "authentication_failed"
+        runtime._check_completed(self.key)
+        self.assertIsNone(warning())
+        issue = registry.async_get_issue(DOMAIN, "access_" + self.key)
+        self.assertEqual(issue.translation_key, "authentication_failed")
+        self.assertEqual(issue.severity, ir.IssueSeverity.ERROR)
+        self.backend.restore_missing.assert_not_awaited()
+
+    async def test_transient_outage_and_shutdown_cancel_pending_warnings(self):
+        _, runtime = await self.make_runtime(phase="active")
+        self.backend.read_ha.side_effect = OSError()
+        runtime.engine.states[self.key].last_verified = runtime.engine.clock()
+        await runtime.engine.check_all()
+        timer = runtime.connections.pending[self.key]
+        await runtime.notify(self.target, DeviceState(status="healthy"), True)
+        self.assertTrue(timer.cancelled())
+        await runtime.engine.check_all()
+        timer = runtime.connections.pending[self.key]
+        await runtime.stop()
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(ir.async_get(self.hass).async_get_issue(DOMAIN, "connection_lost"))

@@ -1,4 +1,4 @@
-"""Independent, notification-only supervision of completed device checks."""
+"""Independent, read-only supervision of completed device checks."""
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -74,14 +74,6 @@ class HeartbeatWatchdog:
         count = len(self.reported)
         if count:
             create_issue(self.hass, ISSUE_ID, ISSUE_ID, self.entry_id, ir.IssueSeverity.WARNING)
-            device_label = "HomePod" if count == 1 else "HomePods"
-            persistent_notification.async_create(
-                self.hass,
-                f"Sensor checks have not completed for at least 15 minutes for {count} {device_label}. "
-                "Review the Sensor access diagnostics and Repairs. No pairing changes were made by this alert.",
-                title="HomePod Sensor Link monitoring has stalled",
-                notification_id=self.notification_id,
-            )
         else:
             self.clear_alert()
 

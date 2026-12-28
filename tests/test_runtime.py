@@ -42,7 +42,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.targets = [t for t, _ in self.records]
         self.native_entries = {t["entry_id"]: e for t, e in self.records}
         self.lookup_patch = patch.object(
-            self.hass.config_entries, "async_get_entry", side_effect=self.native_entries.get
+            self.hass.config_entries,
+            "async_get_entry",
+            side_effect={**self.native_entries, self.entry.entry_id: self.entry}.get,
         )
         self.lookup_patch.start()
         self.addCleanup(self.lookup_patch.stop)
