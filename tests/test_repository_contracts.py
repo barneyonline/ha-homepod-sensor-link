@@ -205,12 +205,14 @@ class RepositoryContractTests(unittest.TestCase):
         secret_steps = [step for step in job["steps"] if "secrets." in json.dumps(step)]
         self.assertEqual(len(secret_steps), 2)
         self.assertEqual(secret_steps[1]["with"]["report_type"], "test_results")
-        self.assertEqual(secret_steps[1]["with"]["files"], "coverage/2026.12.0/junit.xml")
+        versions = load_validation_config()["home_assistant"]
+        self.assertEqual(
+            secret_steps[1]["with"]["files"].split(","), [f"coverage/{version}/junit.xml" for version in versions]
+        )
         upload = secret_steps[0]
         self.assertTrue(upload["uses"].startswith("codecov/codecov-action@"))
         self.assertEqual(upload["with"]["token"], "${{ secrets.CODECOV_TOKEN }}")
         self.assertEqual(upload["with"]["slug"], "barneyonline/ha-homepod-sensor-link")
-        versions = load_validation_config()["home_assistant"]
         self.assertEqual(
             upload["with"]["files"].split(","), [f"coverage/{version}/coverage.xml" for version in versions]
         )
@@ -271,7 +273,7 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_deliberate_runtime_inventory_matches_hacs(self):
         config = load_validation_config()
-        self.assertEqual(config["home_assistant"], ["2026.12.0"])
+        self.assertEqual(config["home_assistant"], ["2026.12.0", "2027.1.0b0"])
         minimum = json.loads((ROOT / "hacs.json").read_text())["homeassistant"]
         self.assertEqual(minimum, config["home_assistant"][0])
         self.assertEqual(config["typing_ha"], minimum)
