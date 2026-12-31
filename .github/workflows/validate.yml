@@ -105,7 +105,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: barneyonline/ha-homepod-sensor-link
-          files: coverage/2026.12.0/coverage.xml
+          files: coverage/2026.12.0/coverage.xml,coverage/2027.1.0b0/coverage.xml
           disable_search: true
           disable_file_fixes: true
           disable_safe_directory: true
@@ -118,7 +118,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: barneyonline/ha-homepod-sensor-link
-          files: coverage/2026.12.0/junit.xml
+          files: coverage/2026.12.0/junit.xml,coverage/2027.1.0b0/junit.xml
           report_type: test_results
           disable_search: true
           disable_file_fixes: true
@@ -186,7 +186,7 @@ jobs:
           override_commit: ${{ github.event.pull_request.head.sha }}
           override_pr: ${{ github.event.pull_request.number }}
           slug: barneyonline/ha-homepod-sensor-link
-          files: coverage/2026.12.0/coverage.xml
+          files: coverage/2026.12.0/coverage.xml,coverage/2027.1.0b0/coverage.xml
           disable_search: true
           disable_file_fixes: true
           disable_safe_directory: true
@@ -202,7 +202,7 @@ jobs:
           override_commit: ${{ github.event.pull_request.head.sha }}
           override_pr: ${{ github.event.pull_request.number }}
           slug: barneyonline/ha-homepod-sensor-link
-          files: coverage/2026.12.0/junit.xml
+          files: coverage/2026.12.0/junit.xml,coverage/2027.1.0b0/junit.xml
           report_type: test_results
           disable_search: true
           disable_file_fixes: true

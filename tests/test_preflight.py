@@ -3,13 +3,14 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components import homepod_sensor_link as integration
 from custom_components.homepod_sensor_link.credentials import DOMAIN
-from custom_components.homepod_sensor_link.diagnostics import async_get_config_entry_diagnostics
+from custom_components.homepod_sensor_link.diagnostics import ISSUE_KEYS_TO_REDACT, async_get_config_entry_diagnostics
 from custom_components.homepod_sensor_link.engine import AuthenticationFailure, SafetyFailure
 import test_onboarding_v2 as fixtures
 
@@ -18,6 +19,14 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = fixtures.OnboardingTests.asyncSetUp
     asyncTearDown = fixtures.OnboardingTests.asyncTearDown
     make_runtime = fixtures.OnboardingTests.make_runtime
+
+    def test_repair_diagnostics_hide_single_and_grouped_names_but_keep_count(self):
+        for key, value in (("name", "Example A"), ("names", "Example A, Example B")):
+            with self.subTest(key=key):
+                placeholders = {key: value, "count": "2"}
+                exported = async_redact_data(placeholders, ISSUE_KEYS_TO_REDACT)
+                self.assertEqual(exported, {key: REDACTED, "count": "2"})
+                self.assertEqual(placeholders[key], value)
 
     async def test_startup_probes_are_read_only_and_all_network_failure_retries_setup(self):
         config, runtime = await self.make_runtime()

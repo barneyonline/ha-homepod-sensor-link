@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🔧 Improvements
 
-- None
+- Home Assistant 2027.1 and later redact HomePod names when including Repairs placeholders in downloaded diagnostics.
 
 ### 🔄 Other changes
 
