@@ -12,7 +12,7 @@ Run the complete local gate before submitting changes:
 sh scripts/validate.sh
 ```
 
-The runtime matrix tests the **HA 2026.12.0** minimum, with **aiohomekit 4.0.1** and **Python 3.14**. Docker is required. Runtime tests mount source read-only and run with networking disabled. Reports are written outside the repository. Public tooling downloads during image construction are separate from test execution. Pinned versions live in `devtools/validation.json` and the two `devtools/requirements-*.txt` files.
+The runtime matrix tests the **HA 2026.12.0** minimum and **HA 2027.1.0b0** beta with **aiohomekit 4.0.1** and **Python 3.14**. Docker is required. Runtime tests mount source read-only and run with networking disabled. Reports are written outside the repository. Public tooling downloads during image construction are separate from test execution. Pinned versions live in `devtools/validation.json` and the two `devtools/requirements-*.txt` files.
 
 Focused commands:
 
